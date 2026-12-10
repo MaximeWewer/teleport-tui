@@ -21,6 +21,7 @@ use domain::profile::ProfileSummary;
 use domain::recording::SessionRecording;
 use domain::request::AccessRequest;
 use domain::resource::{App as AppResource, Database, KubeCluster, Resource};
+use domain::secret::SecretString;
 use domain::value::{ClusterName, DeviceName, Hostname, Identifier, Login, ResourceName};
 use infrastructure::launch_env::{LaunchEnv, LaunchEnvHook};
 use zeroize::Zeroizing;
@@ -155,8 +156,10 @@ pub(crate) enum Mode {
     ConfirmLogout,
     CreateToken,
     ShowToken,
-    /// Confirming removal of the selected provision token (`tctl tokens rm`).
-    ConfirmTokenRm,
+    /// Confirming removal of the carried provision token (`tctl tokens rm`).
+    /// The name is captured when the dialog opens, so a refresh that moves the
+    /// selection meanwhile can't redirect the removal to another token.
+    ConfirmTokenRm(SecretString),
     /// Editing the `tctl users add` form (username + roles).
     AddUser,
     /// Confirming a `tctl users reset` for the carried user.

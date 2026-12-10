@@ -234,7 +234,7 @@ pub(super) fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
             Mode::Login(_) => "type login  Enter connect  Esc cancel",
             Mode::CreateRequest => "type roles (comma-separated)  Enter create  Esc cancel",
             Mode::ConfirmLogout => "log out of Teleport?  y/Enter confirm  Esc cancel",
-            Mode::ConfirmTokenRm => "remove this join token?  y/Enter confirm  Esc cancel",
+            Mode::ConfirmTokenRm(_) => "remove this join token?  y/Enter confirm  Esc cancel",
             Mode::ConfirmUserReset(_) => {
                 "reset this user's credentials?  y/Enter confirm  Esc cancel"
             }

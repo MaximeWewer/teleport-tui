@@ -42,7 +42,7 @@ pub(crate) fn render(frame: &mut Frame, app: &mut App) {
         Mode::Login(_) => render_login(frame, app),
         Mode::CreateRequest => render_create(frame, app),
         Mode::ConfirmLogout => render_confirm_logout(frame),
-        Mode::ConfirmTokenRm => render_confirm_token_rm(frame),
+        Mode::ConfirmTokenRm(name) => render_confirm_token_rm(frame, &name.masked()),
         Mode::ConfirmUserReset(_) => render_confirm_user_reset(frame, app),
         Mode::AddUser => render_add_user(frame, app),
         Mode::ShowInvite => render_invite(frame, app),

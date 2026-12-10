@@ -9,6 +9,7 @@
 
 use application::command as cmd;
 use domain::error::DomainError;
+use domain::secret::SecretString;
 use domain::value::{DeviceName, ResourceName, RoleList, SessionId};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -76,7 +77,7 @@ impl App {
             Mode::Login(_) => self.on_key_login(key),
             Mode::CreateRequest => self.on_key_create(key),
             Mode::ConfirmLogout => self.on_key_confirm_logout(key),
-            Mode::ConfirmTokenRm => self.on_key_confirm_token_rm(key),
+            Mode::ConfirmTokenRm(_) => self.on_key_confirm_token_rm(key),
             Mode::CreateToken => self.on_key_token(key),
             Mode::UserPicker(_) => self.on_key_user_picker(key),
             Mode::ToolPicker { .. } => self.on_key_tool_picker(key),
@@ -226,8 +227,13 @@ impl App {
             // Token generation lives only on the Tokens tab.
             (Tab::Tokens, 'g') => self.enter_input_mode(Mode::CreateToken),
             // Tokens tab: remove the selected token (`tctl tokens rm <name>`).
-            (Tab::Tokens, 'd') if self.selected_index().is_some() => {
-                self.mode = Mode::ConfirmTokenRm;
+            (Tab::Tokens, 'd') => {
+                if self.refuse_admin_action_when_aggregating() {
+                    return None;
+                }
+                if let Some(name) = self.selected_token_name() {
+                    self.mode = Mode::ConfirmTokenRm(name);
+                }
             }
             // Users tab: create a user (form) or reset the selected user.
             (Tab::Users, 'n') => {
@@ -235,6 +241,9 @@ impl App {
                 self.mode = Mode::AddUser;
             }
             (Tab::Users, 'R') => {
+                if self.refuse_admin_action_when_aggregating() {
+                    return None;
+                }
                 if let Some(name) = self.selected_user_name() {
                     self.mode = Mode::ConfirmUserReset(name);
                 }
@@ -625,12 +634,7 @@ impl App {
     /// wiped on drop too; it is never logged. A leading `-` is rejected as a
     /// defensive argument-injection guard.
     fn confirm_token_rm(&mut self) {
-        self.mode = Mode::Normal;
-        let Some(name) = self
-            .selected_index()
-            .and_then(|i| self.lists.tokens.get(i))
-            .map(|t| t.name.clone())
-        else {
+        let Mode::ConfirmTokenRm(name) = std::mem::replace(&mut self.mode, Mode::Normal) else {
             return;
         };
         if name.is_empty() || name.expose().starts_with('-') {
@@ -651,6 +655,24 @@ impl App {
             TextEvent::Edited => {}
         }
         Outcome::Continue
+    }
+
+    /// Name of the selected token on the Tokens tab (single-cluster view).
+    fn selected_token_name(&self) -> Option<SecretString> {
+        self.selected_index()
+            .and_then(|i| self.lists.tokens.get(i))
+            .map(|t| t.name.clone())
+    }
+
+    /// Row-targeted admin actions (token removal, user reset) need the typed
+    /// single-cluster list: in the all-clusters view the selection indexes the
+    /// aggregate rows instead, so refuse with a hint rather than act on the
+    /// wrong entry. Returns `true` when refused.
+    fn refuse_admin_action_when_aggregating(&mut self) -> bool {
+        if self.aggregating() {
+            self.status = Some("pick a single cluster (c) to act on a specific entry".to_owned());
+        }
+        self.aggregating()
     }
 
     /// Name of the selected user on the Users tab (for `tctl users reset`).

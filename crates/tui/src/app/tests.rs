@@ -1951,7 +1951,7 @@ fn token_rm_opens_confirm_then_cancels() {
     let mut app = test_app();
     app.on_key(press('8'));
     app.on_key(press('d')); // selected row 0 → confirm dialog
-    assert_eq!(app.mode, Mode::ConfirmTokenRm);
+    assert!(matches!(app.mode, Mode::ConfirmTokenRm(_)));
     app.on_key(KeyEvent::from(KeyCode::Esc));
     assert_eq!(app.mode, Mode::Normal);
 }
@@ -2578,4 +2578,38 @@ fn profile_validity_reads_as_expired_time_or_date() {
         "valid until 2026-10-12 22:05"
     );
     assert_eq!(profile_validity(&p("x", now), now), "expired");
+}
+
+#[test]
+fn token_rm_keeps_the_token_chosen_when_the_dialog_opened() {
+    let mut app = test_app();
+    app.on_key(press('8'));
+    app.on_key(KeyEvent::from(KeyCode::Down)); // second token
+    let second = app.lists.tokens[1].name.clone();
+    app.on_key(press('d'));
+    assert!(matches!(&app.mode, Mode::ConfirmTokenRm(n) if *n == second));
+    // An auto-refresh lands meanwhile and resets the selection to row 0.
+    app.table.select(Some(0));
+    assert!(matches!(&app.mode, Mode::ConfirmTokenRm(n) if *n == second));
+    app.on_key(press('y'));
+    assert_eq!(app.mode, Mode::Normal);
+}
+
+#[test]
+fn row_targeted_admin_actions_are_refused_in_the_all_clusters_view() {
+    let mut app = test_app();
+    app.on_key(press('8'));
+    app.agg.enabled = true;
+    app.on_key(press('d'));
+    assert_eq!(app.mode, Mode::Normal);
+    assert!(
+        app.status
+            .as_deref()
+            .unwrap_or_default()
+            .contains("single cluster")
+    );
+    app.on_key(press('5'));
+    app.agg.enabled = true;
+    app.on_key(press('R'));
+    assert_eq!(app.mode, Mode::Normal);
 }

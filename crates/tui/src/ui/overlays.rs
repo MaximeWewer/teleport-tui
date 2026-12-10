@@ -655,11 +655,11 @@ pub(super) fn render_confirm_logout(frame: &mut Frame) {
     );
 }
 
-pub(super) fn render_confirm_token_rm(frame: &mut Frame) {
+pub(super) fn render_confirm_token_rm(frame: &mut Frame, masked_name: &str) {
     let area = centered(frame.area(), 56, 18);
     frame.render_widget(Clear, area);
     let text = vec![
-        Line::from("Remove the selected join token?"),
+        Line::from(format!("Remove join token \"{masked_name}\"?")),
         Line::from(Span::styled(
             "This revokes it immediately and cannot be undone.",
             Style::default().fg(Color::DarkGray),
