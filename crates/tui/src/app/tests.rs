@@ -2742,3 +2742,37 @@ fn dead_forwards_and_proxies_are_dropped_on_tick() {
     app.tick();
     assert_eq!(app.forwards.len(), 1);
 }
+
+/// Admin repo whose listings panic (a bug in an adapter).
+#[derive(Debug)]
+struct PanickingAdmin;
+impl AdminRepository for PanickingAdmin {
+    fn list_users(&self) -> Result<Vec<AdminUser>, DomainError> {
+        panic!("adapter bug")
+    }
+    fn list_roles(&self) -> Result<Vec<AdminRole>, DomainError> {
+        panic!("adapter bug")
+    }
+    fn generate_token(&self, _t: &TokenTypes) -> Result<GeneratedToken, DomainError> {
+        panic!("adapter bug")
+    }
+}
+
+#[test]
+fn a_panicking_job_becomes_its_failed_result() {
+    let repos = test_repos_with(Box::new(PanickingAdmin), Box::new(FakeAuth));
+    let result = super::dispatch::run_job_guarded(
+        &repos,
+        super::dispatch::Job::List {
+            tab: Tab::Users,
+            ctx: None,
+        },
+    );
+    match result {
+        JobResult::List {
+            tab: Tab::Users,
+            result: Err(DomainError::Backend { code, .. }),
+        } => assert_eq!(code, "INTERNAL_PANIC"),
+        _ => panic!("expected a failed Users listing"),
+    }
+}

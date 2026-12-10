@@ -36,8 +36,9 @@ use domain::value::{ClusterName, ProxyAddr, ResourceName, RoleList, TokenTypes};
 
 use super::{AggRow, ProxyEvent, Repositories, Tab};
 
-/// A unit of CLI work to run off the UI thread.
-#[derive(Debug)]
+/// A unit of CLI work to run off the UI thread. `Clone` so a pool worker can
+/// keep a copy to build the failed result if the job panics.
+#[derive(Debug, Clone)]
 pub(super) enum Job {
     Clusters,
     Status,
@@ -275,6 +276,25 @@ fn run_job(repos: &Repositories, job: Job) -> JobResult {
             cluster: ctx.name,
         },
     }
+}
+
+/// [`run_job`] on a pool worker: a panic (a bug) becomes the job's failed
+/// result instead of killing the worker - the pool never respawns one, so a few
+/// panics would otherwise stall every later job - and of leaving the UI waiting
+/// on a result that never comes. The panic itself is logged by the panic hook.
+pub(super) fn run_job_guarded(repos: &Repositories, job: Job) -> JobResult {
+    let fallback = job.clone();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(repos, job))).unwrap_or_else(
+        |_| {
+            failed_job(
+                fallback,
+                DomainError::Backend {
+                    code: "INTERNAL_PANIC",
+                    detail: "background job crashed (details in the error log)".to_owned(),
+                },
+            )
+        },
+    )
 }
 
 /// The error result of `job`, for when it cannot run at all (its cluster could
@@ -622,9 +642,9 @@ impl Dispatcher {
                         let _guard = profile_lock
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        run_job(&repos, job)
+                        run_job_guarded(&repos, job)
                     } else {
-                        run_job(&repos, job)
+                        run_job_guarded(&repos, job)
                     };
                     let _ = job_tx.send((seq, result));
                 }

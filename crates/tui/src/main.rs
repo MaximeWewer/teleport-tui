@@ -69,7 +69,7 @@ use ratatui::crossterm::terminal::{
 };
 use std::time::Duration;
 
-use domain::port::{AdminRepository, CapabilityProbe};
+use domain::port::{AdminRepository, CapabilityProbe, ErrorLog};
 use domain::value::{ClusterName, ResourceName};
 use infrastructure::capability::TshCapabilityProbe;
 use infrastructure::config::{Config, ConfigFileStore, default_kube_tools};
@@ -581,9 +581,50 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// A panic on a background thread, recorded in the error log.
+struct BackgroundPanic(String);
+
+impl domain::error::ReportableError for BackgroundPanic {
+    fn code(&self) -> &'static str {
+        "INTERNAL_PANIC"
+    }
+    fn category(&self) -> domain::error::Category {
+        domain::error::Category::Internal
+    }
+    fn message(&self) -> String {
+        self.0.clone()
+    }
+}
+
+/// Restore the terminal before a panic of the UI thread is printed. A panic on
+/// a background thread (worker pool, proxy launch) must not touch the terminal,
+/// which the UI keeps running on, nor print over the TUI: it is written to the
+/// error log instead, and the worker pool turns it into a failed job result.
 fn install_panic_hook() {
+    // Installed from the main (UI) thread.
+    let ui_thread = thread::current().id();
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if thread::current().id() != ui_thread {
+            let location = info
+                .location()
+                .map_or_default(|l| format!(" at {}:{}", l.file(), l.line()));
+            let payload = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            NdjsonLogger::at_default_path().record(
+                "tui",
+                domain::port::LogLevel::Error,
+                &BackgroundPanic(redact_message(&format!(
+                    "background thread panicked{location}: {payload}"
+                ))),
+                "panic",
+            );
+            return;
+        }
         let _ = execute!(
             io::stdout(),
             DisableBracketedPaste,
