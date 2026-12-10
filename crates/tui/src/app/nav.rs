@@ -133,7 +133,7 @@ impl App {
         // `agg.cache` inside the dispatch_aggregate* helpers, not the scoped
         // `cache_key`.
         let aggregated = self.agg.enabled;
-        if !aggregated && self.cache_key.get(&tab) == Some(&self.desired_key(tab)) {
+        if !aggregated && self.cache_key.get(&tab) == Some(&self.desired_key()) {
             self.loading = false;
             self.recompute_visible();
             self.status = Some(format!("{} {} (cached)", self.active_len(), tab.title()));
@@ -142,16 +142,20 @@ impl App {
         }
     }
 
-    /// Cache marker for `tab`: the cluster name for cluster-scoped tabs, or a
-    /// constant for root-scoped admin tabs.
-    pub(super) fn desired_key(&self, tab: Tab) -> String {
-        if tab.is_admin() {
-            "@admin".to_owned()
-        } else {
-            self.topology
-                .as_ref()
-                .map_or_default(|t| t.selected().name.to_string())
-        }
+    /// Cache marker for a tab: the selected cluster's name. Admin tabs too:
+    /// their listing is re-keyed to the selected cluster, so a leaf's users
+    /// must not be served as root's (or the reverse) from the cache.
+    pub(super) fn desired_key(&self) -> String {
+        self.topology
+            .as_ref()
+            .map_or_default(|t| t.selected().name.to_string())
+    }
+
+    /// Whether the selected cluster is the profile's root (or no topology yet).
+    pub(super) fn selected_is_root(&self) -> bool {
+        self.topology
+            .as_ref()
+            .is_none_or(|t| t.selected().name == t.root().name)
     }
 
     fn active_len(&self) -> usize {

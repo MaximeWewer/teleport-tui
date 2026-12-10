@@ -2657,3 +2657,45 @@ fn admin_action_on_the_root_view_runs_without_rekeying() {
     assert_eq!(app.mode, Mode::ShowToken);
     assert!(calls.lock().unwrap().is_empty());
 }
+
+#[test]
+fn admin_tab_cache_is_per_cluster() {
+    let mut app = test_app();
+    view_cluster(&mut app, "leaf.example");
+    app.tab = Tab::Users;
+    app.reload_active();
+    assert_eq!(
+        app.cache_key.get(&Tab::Users).map(String::as_str),
+        Some("leaf.example")
+    );
+
+    // Back on root, the leaf's users must not be served from the cache.
+    view_cluster(&mut app, "root.example");
+    app.on_key(press('1'));
+    app.on_key(press('5'));
+    assert!(
+        !app.status
+            .as_deref()
+            .unwrap_or_default()
+            .contains("(cached)"),
+        "{:?}",
+        app.status
+    );
+    assert_eq!(
+        app.cache_key.get(&Tab::Users).map(String::as_str),
+        Some("root.example")
+    );
+}
+
+#[test]
+fn admin_tabs_are_not_prefetched_while_a_leaf_is_selected() {
+    let mut app = test_app();
+    view_cluster(&mut app, "leaf.example");
+    app.cache_key.clear();
+    app.prefetch_all();
+    assert!(
+        app.cache_key.keys().all(|t| !t.is_admin()),
+        "{:?}",
+        app.cache_key
+    );
+}

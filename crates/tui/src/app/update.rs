@@ -382,7 +382,7 @@ impl App {
             // unless this result happens to be for the active tab (rare race).
             // On error, leave it uncached → refetched on first visit.
             if outcome.is_ok() {
-                let key = self.desired_key(tab);
+                let key = self.desired_key();
                 self.cache_key.insert(tab, key);
                 // A successful root-scoped admin listing (`tctl get users`, …)
                 // *proves* we have admin rights, so reveal the admin tabs now
@@ -405,7 +405,7 @@ impl App {
             Ok(n) => {
                 self.recompute_visible();
                 // Mark this tab as cached for the current context.
-                let key = self.desired_key(tab);
+                let key = self.desired_key();
                 self.cache_key.insert(tab, key);
                 self.status = Some(format!("{n} {}", tab.title()));
             }
@@ -454,8 +454,14 @@ impl App {
             if !want {
                 continue;
             }
-            if self.cache_key.get(&tab) == Some(&self.desired_key(tab)) {
+            if self.cache_key.get(&tab) == Some(&self.desired_key()) {
                 continue; // already cached for this context
+            }
+            // An admin listing (`tctl`) reads the active profile, which rests on
+            // root: warming it is only right when root is the selected cluster.
+            // A leaf's admin tabs load (re-keyed) when visited.
+            if tab.is_admin() && !self.selected_is_root() {
+                continue;
             }
             if let Some(job) = Job::list(tab, ctx.as_ref()) {
                 self.send(seq, job, Lane::Prefetch);
@@ -585,21 +591,16 @@ impl App {
     /// aggregate reuse data already fetched for a cluster instead of refetching it
     /// on the scoped → all-clusters switch.
     ///
-    /// The seed cluster differs by tab: admin listings go through `tctl` against
-    /// the **root** proxy (see `admin_cluster_rows`), so their scoped rows belong
-    /// to root regardless of the picker selection; every other tab holds the
-    /// **selected** cluster's rows. Recordings rebuilds its rows explicitly to keep
-    /// each row's `sid` (needed to `tsh play` from the aggregate).
+    /// The seed rows belong to the **selected** cluster, for admin tabs too (their
+    /// scoped listing is re-keyed to it). Recordings rebuilds its rows explicitly
+    /// to keep each row's `sid` (needed to `tsh play` from the aggregate).
     fn scoped_agg_seed(&self, tab: Tab) -> Option<(ClusterName, Vec<AggRow>)> {
-        if self.cache_key.get(&tab) != Some(&self.desired_key(tab)) {
+        if self.cache_key.get(&tab) != Some(&self.desired_key()) {
             return None; // scoped data is stale / for another cluster
         }
-        let topo = self.topology.as_ref()?;
-        let cluster = if tab.is_admin() {
-            topo.root().name.clone()
-        } else {
-            topo.selected().name.clone()
-        };
+        // Every scoped listing - admin ones included, re-keyed to the selected
+        // cluster before `tctl` runs - holds the selected cluster's rows.
+        let cluster = self.topology.as_ref()?.selected().name.clone();
         // Recordings carries a per-row sid the plain cells can't reconstruct.
         if tab != Tab::Recordings {
             let rows = agg_rows_of(&cluster, self.lists.rows(tab));
