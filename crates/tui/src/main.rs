@@ -180,11 +180,27 @@ fn real_main() -> Result<(), String> {
     // Before the terminal is taken over: from here on SIGHUP/SIGTERM/SIGINT only
     // raise a flag the event loop polls, so shutdown always goes through Drop.
     signals::install().map_err(|e| e.to_string())?;
+    // Last line of defence if the event loop can't get back to its shutdown
+    // check (a terminal read stuck on a dead pty): stop every child, then exit.
+    signals::spawn_watchdog(emergency_shutdown);
 
     let _guard = TerminalGuard::enter().map_err(|e| e.to_string())?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
     run(&mut terminal, &mut application, refresh).map_err(|e| e.to_string())
+}
+
+/// The watchdog's cleanup when the event loop is stuck: kill every background
+/// child, then try to put the terminal back (it is usually gone already).
+fn emergency_shutdown() {
+    proxy::shutdown();
+    let _ = execute!(
+        io::stdout(),
+        DisableBracketedPaste,
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    );
+    let _ = disable_raw_mode();
 }
 
 /// Kills every background child on drop (see [`proxy::shutdown`]). Idempotent,

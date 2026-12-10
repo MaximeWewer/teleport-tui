@@ -18,6 +18,7 @@ use std::sync::LazyLock;
 #[cfg(unix)]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// Raised by SIGHUP / SIGTERM: the TUI must shut down.
 static TERMINATE: LazyLock<Arc<AtomicBool>> = LazyLock::new(|| Arc::new(AtomicBool::new(false)));
@@ -113,6 +114,41 @@ pub(crate) fn terminate_requested() -> bool {
 /// The event loop should exit (termination, or a SIGINT outside a hand-off).
 pub(crate) fn shutdown_requested() -> bool {
     terminate_requested() || INTERRUPT.load(Ordering::Relaxed)
+}
+
+/// How long the event loop gets to shut down on its own once termination is
+/// requested, before the watchdog does it. Covers a hand-off child's hang-up
+/// grace and the proxies' stop.
+const WATCHDOG_GRACE: Duration = Duration::from_secs(5);
+
+/// How often the watchdog looks.
+const WATCHDOG_PERIOD: Duration = Duration::from_millis(250);
+
+/// Start the shutdown watchdog. The event loop polls [`shutdown_requested`]
+/// between terminal reads, but a read can never return: when the pty dies
+/// without a SIGHUP, `crossterm`'s `event::poll` spins on the dead tty instead
+/// of honouring its timeout, pinning a core forever while every background
+/// child keeps running. So once a termination is requested ([`terminate_requested`]:
+/// SIGHUP/SIGTERM or a lost terminal) and the process is still alive after
+/// [`WATCHDOG_GRACE`], this thread runs `cleanup` (stop the children, restore
+/// the terminal, best effort) and exits the process with status 129 (hang-up).
+pub(crate) fn spawn_watchdog(cleanup: fn()) {
+    std::thread::spawn(move || watchdog(cleanup, WATCHDOG_PERIOD, WATCHDOG_GRACE));
+}
+
+fn watchdog(cleanup: fn(), period: Duration, grace: Duration) {
+    let mut since: Option<Instant> = None;
+    loop {
+        std::thread::sleep(period);
+        if !terminate_requested() {
+            continue;
+        }
+        let start = *since.get_or_insert_with(Instant::now);
+        if start.elapsed() >= grace {
+            cleanup();
+            std::process::exit(129);
+        }
+    }
 }
 
 /// Forget a SIGINT received while a child owned the terminal: the user's Ctrl-C
