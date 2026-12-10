@@ -131,7 +131,9 @@ impl<R: CommandRunner> AdminRepository for TctlAdminRepository<R> {
         // takes the name positionally - there is no stdin/file form - so this
         // brief exposure can't be avoided from here. The argv `String` is not
         // wiped either (std's `Command` keeps its own copies).
-        self.run(args(&["tokens", "rm", token])).map(|_| ())
+        self.run(args(&["tokens", "rm", token]))
+            .map(|_| ())
+            .map_err(|e| scrub_value(e, token))
     }
 
     fn add_user(&self, user: &ResourceName, roles: &RoleList) -> Result<InviteLink, DomainError> {
@@ -418,9 +420,42 @@ impl AdminRepository for UnavailableAdmin {
     }
 }
 
+/// Mask `secret` wherever a failure's free text echoes it. `tctl` errors quote
+/// the token name (e.g. `token "x" not found`), and [`redact_message`] only
+/// catches long token-shaped words, so a short custom join token would reach
+/// the status bar and the error log in clear.
+///
+/// [`redact_message`]: crate::redact::redact_message
+fn scrub_value(err: DomainError, secret: &str) -> DomainError {
+    match err {
+        DomainError::Backend { code, detail } if !secret.is_empty() => DomainError::Backend {
+            code,
+            detail: detail.replace(secret, "****"),
+        },
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_rm_failure_never_echoes_the_token() {
+        let repo = TctlAdminRepository::new(
+            FailingRunner {
+                stderr: "ERROR: token \"abc123\" is not found",
+            },
+            "tctl".into(),
+        );
+        match repo.remove_token("abc123") {
+            Err(DomainError::Backend { detail, .. }) => {
+                assert!(!detail.contains("abc123"), "{detail}");
+                assert!(detail.contains("****"), "{detail}");
+            }
+            other => panic!("expected a backend error, got {other:?}"),
+        }
+    }
 
     /// Runner that fails every command with `stderr`.
     #[derive(Debug)]
