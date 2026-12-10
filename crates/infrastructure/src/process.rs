@@ -83,7 +83,7 @@ fn run_with_timeout(req: &CommandRequest, timeout: Duration) -> std::io::Result<
     run_with_env(req, &[], timeout)
 }
 
-/// Like [`run_with_timeout`], with extra environment variables set on the
+/// Like the default runner, with extra environment variables set on the
 /// child (on top of the inherited environment).
 ///
 /// # Errors
