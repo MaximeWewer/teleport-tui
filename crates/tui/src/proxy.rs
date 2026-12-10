@@ -473,11 +473,19 @@ pub(crate) fn has_exited(child: &mut Child) -> bool {
 /// the URL is a controlled localhost address).
 fn open_browser(url: &str) {
     let mut cmd = browser_command(url);
-    let _ = cmd
+    let spawned = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+    // Reap the launcher (`xdg-open`/`open`/`cmd`) when it exits, instead of
+    // leaving a zombie per opened app for the TUI's lifetime. It is deliberately
+    // not tracked for shutdown: the browser it starts belongs to the user.
+    if let Ok(mut launcher) = spawned {
+        thread::spawn(move || {
+            let _ = launcher.wait();
+        });
+    }
 }
 
 #[cfg(target_os = "linux")]
