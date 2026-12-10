@@ -148,7 +148,6 @@ struct MfaDeviceDto {
 #[derive(Debug, Default, DeJson)]
 struct MfaMarker {
     #[nserde(default)]
-    #[allow(dead_code)]
     _present: Option<bool>,
 }
 
