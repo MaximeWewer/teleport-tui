@@ -13,9 +13,6 @@
 //!
 //! [`select_cluster`]: domain::port::AuthGateway::select_cluster
 
-// nanoserde's derived `DeJson` impls expand to `?`-style blocks clippy flags.
-#![allow(clippy::question_mark)]
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 

@@ -2,10 +2,6 @@
 //! entities (anti-corruption layer). A schema change in Teleport only touches
 //! the DTOs/mapping here, never the domain.
 
-// nanoserde's derived `DeJson` impls expand to `?`-style blocks clippy flags;
-// suppress that pedantic noise for this DTO-heavy module only.
-#![allow(clippy::question_mark)]
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 

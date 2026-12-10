@@ -4,8 +4,6 @@
 //! Child of `tsh`: shared helpers (`TshCli`, `tsh_adapter!`, `parse_json`, `sorted_labels`,
 //! `MetaDto`) come from `super`.
 
-#![allow(clippy::question_mark)]
-
 use domain::error::DomainError;
 use domain::mfa::MfaDevice;
 use domain::port::AuthGateway;
