@@ -1,0 +1,8 @@
+# Local `cargo audit` settings (CI gates on cargo-deny, which is not affected).
+[advisories]
+ignore = [
+    # False positive: the advisory targets the crates.io `domain` crate (DNS
+    # library); cargo-audit matches it by name against this workspace's own
+    # path crate `crates/domain`, which is unrelated and never published.
+    "RUSTSEC-2026-0310",
+]
