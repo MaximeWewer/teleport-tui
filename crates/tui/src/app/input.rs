@@ -642,7 +642,7 @@ impl App {
             return;
         }
         self.status = Some("removing token…".to_owned());
-        self.dispatch_aux(Job::RemoveToken(name));
+        self.dispatch_admin_action(Job::RemoveToken(name));
     }
 
     fn on_key_token(&mut self, key: KeyEvent) -> Outcome {
@@ -718,7 +718,7 @@ impl App {
         };
         self.mode = Mode::Normal;
         self.status = Some(format!("creating user {user}…"));
-        self.dispatch_aux(Job::AddUser { user, roles });
+        self.dispatch_admin_action(Job::AddUser { user, roles });
         Outcome::Continue
     }
 
@@ -737,7 +737,7 @@ impl App {
             return;
         };
         self.status = Some(format!("resetting {user}…"));
-        self.dispatch_aux(Job::ResetUser(user));
+        self.dispatch_admin_action(Job::ResetUser(user));
     }
 
     /// MFA-devices popup: navigate, register a new device, or remove one.

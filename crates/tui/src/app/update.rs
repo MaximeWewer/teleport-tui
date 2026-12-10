@@ -23,6 +23,28 @@ impl App {
         self.send(self.profile_gen, job, Lane::Other);
     }
 
+    /// Dispatch an admin action (`tctl` write) against the cluster whose admin
+    /// listing is on screen: the selected cluster in the single-cluster view,
+    /// root in the all-clusters view. A leaf target re-keys the profile around
+    /// the call (under the profile lock); root runs as is, since the profile
+    /// always rests on root outside a fan-out step.
+    pub(super) fn dispatch_admin_action(&mut self, job: Job) {
+        let target = self.topology.as_ref().and_then(|t| {
+            let (selected, root) = (&t.selected().name, &t.root().name);
+            (!self.agg.enabled && selected != root).then(|| (selected.clone(), root.clone()))
+        });
+        let Some((cluster, root)) = target else {
+            self.dispatch_aux(job);
+            return;
+        };
+        for (seq, result) in
+            self.dispatcher
+                .spawn_admin_action(self.profile_gen, job, cluster, root)
+        {
+            self.apply(seq, result);
+        }
+    }
+
     /// Dispatch the active-tab data job, marking the tab as loading and tagging
     /// the request so stale results (from a superseded request) are discarded.
     fn dispatch_tab(&mut self, job: Job) {

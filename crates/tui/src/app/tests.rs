@@ -2613,3 +2613,47 @@ fn row_targeted_admin_actions_are_refused_in_the_all_clusters_view() {
     app.on_key(press('R'));
     assert_eq!(app.mode, Mode::Normal);
 }
+
+/// Select `name` in the topology the way the picker does for a scoped view.
+fn view_cluster(app: &mut App, name: &str) {
+    app.agg.enabled = false;
+    app.topology
+        .as_mut()
+        .unwrap()
+        .select(&ClusterName::try_from(name).unwrap())
+        .unwrap();
+}
+
+#[test]
+fn admin_action_on_a_leaf_view_rekeys_that_leaf_then_restores_root() {
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let mut app = test_app_with(Box::new(FakeAdmin), Box::new(recording_auth(&calls)));
+    view_cluster(&mut app, "leaf.example");
+    app.tab = Tab::Tokens;
+    app.reload_active();
+    calls.lock().unwrap().clear();
+
+    app.on_key(press('d'));
+    app.on_key(press('y'));
+
+    // `tctl tokens rm` ran on the leaf whose tokens were listed, not on root;
+    // the refetch that follows re-keys the leaf the same way.
+    let leaf_then_root = ["leaf.example", "root.example"];
+    assert_eq!(*calls.lock().unwrap(), leaf_then_root.repeat(2));
+    assert_eq!(app.mode, Mode::Normal);
+}
+
+#[test]
+fn admin_action_on_the_root_view_runs_without_rekeying() {
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let mut app = test_app_with(Box::new(FakeAdmin), Box::new(recording_auth(&calls)));
+    app.on_key(press('8'));
+    calls.lock().unwrap().clear();
+    app.on_key(press('g'));
+    for c in "node".chars() {
+        app.on_key(press(c));
+    }
+    app.on_key(KeyEvent::from(KeyCode::Enter));
+    assert_eq!(app.mode, Mode::ShowToken);
+    assert!(calls.lock().unwrap().is_empty());
+}

@@ -120,6 +120,26 @@ pub(super) enum JobResult {
 }
 
 impl Job {
+    /// Whether the job reads or writes through the *active* `~/.tsh` profile
+    /// (no cluster flag: `tctl`, `tsh status`/`clusters`/`mfa ls`). Such a job
+    /// must hold [`Dispatcher::profile_lock`] while it runs: otherwise an admin
+    /// fan-out that has re-keyed the profile to a leaf makes it read - or, for
+    /// an action, *write* - the leaf instead of the cluster it was meant for.
+    const fn uses_active_profile(&self) -> bool {
+        match self {
+            Self::Clusters
+            | Self::Status
+            | Self::Mfa
+            | Self::RemoveToken(_)
+            | Self::AddUser { .. }
+            | Self::ResetUser(_)
+            | Self::GenerateToken(_)
+            | Self::AdminProbe => true,
+            Self::List { ctx, .. } => ctx.is_none(),
+            Self::Sessions(_) | Self::Aggregate { .. } => false,
+        }
+    }
+
     /// The listing job for `tab`: admin tabs need no cluster, cluster-scoped
     /// tabs need `ctx` (`None` without one, e.g. before the topology loads).
     pub(super) fn list(tab: Tab, ctx: Option<&ClusterContext>) -> Option<Self> {
@@ -551,14 +571,16 @@ impl Dispatcher {
         // Async mode drains jobs through a bounded worker pool; sync mode runs
         // them inline (so no pool is needed).
         let generations = Arc::new(Generations::default());
-        let pool = (!synchronous).then(|| Self::start_pool(&repos, &job_tx, &generations));
+        let profile_lock = Arc::new(Mutex::new(()));
+        let pool =
+            (!synchronous).then(|| Self::start_pool(&repos, &job_tx, &generations, &profile_lock));
         Self {
             repos,
             job_tx,
             job_rx,
             proxy_tx,
             proxy_rx,
-            profile_lock: Arc::new(Mutex::new(())),
+            profile_lock,
             generations,
             pool,
             synchronous,
@@ -578,6 +600,7 @@ impl Dispatcher {
         repos: &Arc<Repositories>,
         job_tx: &Sender<(u64, JobResult)>,
         generations: &Arc<Generations>,
+        profile_lock: &Arc<Mutex<()>>,
     ) -> Arc<WorkQueue> {
         let queue = Arc::new(WorkQueue::default());
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
@@ -586,13 +609,24 @@ impl Dispatcher {
             let repos = Arc::clone(repos);
             let job_tx = job_tx.clone();
             let generations = Arc::clone(generations);
+            let profile_lock = Arc::clone(profile_lock);
             std::thread::spawn(move || {
                 // `None` once the dispatcher is dropped → the pool shuts down.
                 while let Some(Work { seq, job, lane }) = queue.pop() {
                     if generations.is_stale(lane, seq) {
                         continue;
                     }
-                    let _ = job_tx.send((seq, run_job(&repos, job)));
+                    // Profile-bound jobs wait out any fan-out step in progress,
+                    // which always leaves the profile back on root.
+                    let result = if job.uses_active_profile() {
+                        let _guard = profile_lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        run_job(&repos, job)
+                    } else {
+                        run_job(&repos, job)
+                    };
+                    let _ = job_tx.send((seq, result));
                 }
             });
         }
@@ -685,6 +719,51 @@ impl Dispatcher {
             };
             for result in results {
                 let _ = tx.send((seq, result));
+            }
+        });
+        Vec::new()
+    }
+
+    /// Run an admin *action* (`tctl tokens add/rm`, `users add/reset`) against
+    /// `cluster` - the one whose listing the user is acting on - by re-keying
+    /// the profile to it, then restoring `root`, all under [`profile_lock`]
+    /// (like [`Dispatcher::spawn_admin_scoped`], minus the tab-staleness skip:
+    /// an action is never superseded). Skipped if the profile changed since.
+    ///
+    /// [`profile_lock`]: Dispatcher::profile_lock
+    pub(super) fn spawn_admin_action(
+        &self,
+        generation: u64,
+        job: Job,
+        cluster: ClusterName,
+        root: ClusterName,
+    ) -> Vec<(u64, JobResult)> {
+        if self.synchronous {
+            if !self.generations.profile_is(generation) {
+                return Vec::new();
+            }
+            return run_scoped(&self.repos, job, &cluster, &root)
+                .into_iter()
+                .map(|r| (generation, r))
+                .collect();
+        }
+        let repos = Arc::clone(&self.repos);
+        let tx = self.job_tx.clone();
+        let profile_lock = Arc::clone(&self.profile_lock);
+        let generations = Arc::clone(&self.generations);
+        std::thread::spawn(move || {
+            let results = {
+                let _guard = profile_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if generations.profile_is(generation) {
+                    run_scoped(&repos, job, &cluster, &root)
+                } else {
+                    Vec::new()
+                }
+            };
+            for result in results {
+                let _ = tx.send((generation, result));
             }
         });
         Vec::new()
@@ -799,10 +878,13 @@ impl Dispatcher {
         let profile_lock = Arc::clone(&self.profile_lock);
         let generations = Arc::clone(&self.generations);
         std::thread::spawn(move || {
+            // The restore and the profile reads after it all go through the
+            // active profile: one critical section, so a fan-out can't re-key
+            // it to a leaf in between.
+            let _guard = profile_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let failed = restore_root.and_then(|root| {
-                let _guard = profile_lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if generations.profile_is(generation) {
                     self::restore_root(&repos, &root)
                 } else {

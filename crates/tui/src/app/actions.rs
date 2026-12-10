@@ -899,7 +899,7 @@ impl App {
         self.mode = Mode::Normal;
         self.input.clear();
         self.status = Some(format!("generating {token_type} token…"));
-        self.dispatch_aux(Job::GenerateToken(token_type));
+        self.dispatch_admin_action(Job::GenerateToken(token_type));
     }
 
     /// `(cluster, id, pending)` of the highlighted access request. In
