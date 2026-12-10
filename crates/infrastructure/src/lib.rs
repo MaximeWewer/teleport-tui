@@ -19,6 +19,7 @@
 
 pub mod capability;
 pub mod config;
+pub mod launch_env;
 pub mod logging;
 pub mod platform;
 pub mod process;

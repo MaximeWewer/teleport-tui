@@ -1,6 +1,7 @@
 //! Application state (the Elm-like "Model") and update logic. Holds injected
 //! repository ports as trait objects (dependency injection from `main`).
 
+use infrastructure::launch_env::LaunchEnvHook;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
@@ -47,6 +48,8 @@ pub(crate) struct App {
     logger: Box<dyn ErrorLog>,
     run_id: String,
     pub(crate) tsh: PathBuf,
+    /// Optional pre-launch environment hook for Kubernetes launchers.
+    pub(crate) launch_env: Option<LaunchEnvHook>,
 
     pub(crate) profile: Option<Profile>,
     /// Every `tsh` profile (one per proxy logged in to), the active one
@@ -148,6 +151,21 @@ pub(crate) struct App {
 /// A non-fatal start-up problem, as a loggable error record.
 struct StartupWarning<'a>(&'a str);
 
+/// A failed `launch_env_command`, recorded in the error log.
+struct LaunchEnvWarning<'a>(&'a str);
+
+impl ReportableError for LaunchEnvWarning<'_> {
+    fn code(&self) -> &'static str {
+        "LAUNCH_ENV_FAILED"
+    }
+    fn category(&self) -> domain::error::Category {
+        domain::error::Category::Internal
+    }
+    fn message(&self) -> String {
+        self.0.to_owned()
+    }
+}
+
 impl ReportableError for StartupWarning<'_> {
     fn code(&self) -> &'static str {
         "STARTUP_WARNING"
@@ -178,6 +196,7 @@ impl App {
         let Settings {
             prefs,
             capabilities,
+            launch_env,
         } = settings;
         Self {
             dispatcher,
@@ -187,6 +206,7 @@ impl App {
             logger,
             run_id,
             tsh,
+            launch_env,
             profile: None,
             profiles: Vec::new(),
             profile_gen: 0,
@@ -345,6 +365,19 @@ impl App {
     /// Note that a handed-off session (e.g. kube shell) has ended.
     pub(crate) fn note_session_ended(&mut self) {
         self.status = Some("session ended".to_owned());
+    }
+
+    /// The launch-env hook failed and the tool ran without its variables: log
+    /// it and keep the reason on the status line once the tool has exited.
+    /// `reason` is display-safe (built by `infrastructure::launch_env`).
+    pub(crate) fn note_launch_env_failed(&mut self, reason: &str) {
+        self.logger.record(
+            "tui",
+            LogLevel::Warn,
+            &LaunchEnvWarning(reason),
+            &self.run_id,
+        );
+        self.status = Some(format!("⚠ {reason} - the tool ran without its variables"));
     }
 
     /// A clone of the proxy-event sender, handed to a worker thread so it can

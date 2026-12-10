@@ -80,12 +80,27 @@ impl CommandRunner for SystemCommandRunner {
 /// Run `req` to completion, bounded by `timeout` (a parameter so tests can use a
 /// short one).
 fn run_with_timeout(req: &CommandRequest, timeout: Duration) -> std::io::Result<CommandOutcome> {
+    run_with_env(req, &[], timeout)
+}
+
+/// Like [`run_with_timeout`], with extra environment variables set on the
+/// child (on top of the inherited environment).
+///
+/// # Errors
+/// Returns an error if the process can't spawn, overruns `timeout`, or its
+/// output pipes never close.
+pub fn run_with_env(
+    req: &CommandRequest,
+    envs: &[(&str, &str)],
+    timeout: Duration,
+) -> std::io::Result<CommandOutcome> {
     // No shell (argv vector). `stdin` is detached so a read-path command can
     // never block on - or steal keystrokes from - the terminal the TUI owns on
     // another thread. `LC_ALL=C` pins tsh's human-readable messages to the
     // English form `classify_failure` matches, regardless of the user's locale.
     let mut cmd = Command::new(&req.bin);
     cmd.args(&req.args)
+        .envs(envs.iter().copied())
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -170,6 +170,15 @@ dir - or just edit and save it from the Settings screen (`p`):
 - **macOS** - `~/Library/Application Support/teleport-tui/config.toml`
 - **Windows** - `%APPDATA%\teleport-tui\config.toml`
 
+An administrator can also deploy a **system-wide** `config.toml`, read first and
+overridden key by key by the per-user file (the Settings screen only writes the per-user
+one, and never copies system values into it):
+
+- **Linux / macOS** - `/etc/teleport-tui/config.toml`
+- **Windows** - `%ProgramData%\teleport-tui\config.toml`
+
+A world-writable system file is ignored (it can name the programs teleport-tui runs).
+
 ```toml
 # Override binary locations (otherwise resolved from PATH / known install dirs)
 tsh_path  = "/usr/local/bin/tsh"
@@ -193,6 +202,36 @@ user  = "alice"
 auth  = "local"   # "" | local | passwordless | sso | <connector name>
 mfa   = "otp"     # "" | otp | cross-platform | platform | sso | browser | auto
 ```
+
+### Launch environment hook
+
+`launch_env_command` runs a helper right before a Kubernetes launcher starts, and adds
+the `KEY=VALUE` lines it prints to **that launcher's environment only**: nothing is
+exported to your shell or written to disk, and the values die with the tool. Typical use:
+hand `k9s` (and the plugins it runs, such as HolmesGPT) a per-user API key fetched from an
+internal service.
+
+```toml
+launch_env_command = "/usr/local/bin/fetch-launch-env"  # absolute path, run without a shell
+launch_env_tools   = "k9s"   # launchers it applies to (default: every kube_tools entry but "shell")
+```
+
+The helper receives the context in `TELEPORT_TUI_KIND` (`kube`), `TELEPORT_TUI_TOOL`,
+`TELEPORT_TUI_CLUSTER`, `TELEPORT_TUI_KUBE_CLUSTER`, `TELEPORT_TUI_KUBE_USER` (when set) and
+`TELEPORT_TUI_TSH` (the `tsh` in use, e.g. to read the Teleport identity), and must answer
+within 10 s:
+
+```sh
+#!/bin/sh
+# stdout: one KEY=VALUE per line (blank lines and # comments ignored)
+echo "ANTHROPIC_API_KEY=$(fetch-key-for "$TELEPORT_TUI_KUBE_CLUSTER")"
+```
+
+If it fails, times out or prints an invalid line, the tool still starts, without the
+variables, and the reason is shown once it exits and logged as `LAUNCH_ENV_FAILED`. Values
+are never displayed or logged, and it cannot override `KUBECONFIG`. Note that anything
+handed to a local process stays readable by the same OS user (`/proc/<pid>/environ`): the
+hook keeps a key out of sight, not out of reach.
 
 ## Logs
 

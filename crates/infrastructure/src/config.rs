@@ -1,4 +1,8 @@
-//! Optional user config (`config.toml`).
+//! Optional config (`config.toml`): a system-wide layer plus a per-user one.
+//!
+//! The system file is deployed by an administrator (see
+//! [`platform::system_config_path`]); the per-user file's keys override it. The
+//! Settings screen only ever writes the per-user file.
 //!
 //! Deliberately a tiny hand-rolled flat `key = value` parser - no TOML
 //! dependency (attack-surface constraint). Unknown keys and invalid values are
@@ -42,6 +46,11 @@ pub struct Config {
     pub kube_user: Option<String>,
     /// Default database user (`tsh db connect --db-user`). When set, skips the prompt.
     pub db_user: Option<String>,
+    /// Helper run before a launcher starts; the `KEY=VALUE` lines it prints are
+    /// added to that launcher's environment only (see [`crate::launch_env`]).
+    pub launch_env_command: Option<PathBuf>,
+    /// Launchers the helper applies to. Empty = every `kube_tools` entry but `shell`.
+    pub launch_env_tools: Vec<String>,
 }
 
 /// Default Kubernetes launchers when none are configured.
@@ -124,13 +133,11 @@ impl Config {
                         "config line {lineno}: invalid refresh_seconds `{value}` (expected whole seconds), auto-refresh disabled"
                     )),
                 },
-                "kube_tools" => {
-                    cfg.kube_tools = value
-                        .split(',')
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty())
-                        .collect();
+                "kube_tools" => cfg.kube_tools = split_list(value),
+                "launch_env_command" if !value.is_empty() => {
+                    cfg.launch_env_command = Some(PathBuf::from(value));
                 }
+                "launch_env_tools" => cfg.launch_env_tools = split_list(value),
                 "proxy" if !value.is_empty() => cfg.proxy = Some(value.to_owned()),
                 "user" if !value.is_empty() => cfg.user = Some(value.to_owned()),
                 "auth" if !value.is_empty() => match AuthMethod::try_from(value) {
@@ -152,11 +159,99 @@ impl Config {
                 "db_user" if !value.is_empty() => cfg.db_user = Some(value.to_owned()),
                 // A known key with an empty value just keeps the default.
                 "tsh_path" | "tctl_path" | "proxy" | "user" | "auth" | "mfa" | "default_login"
-                | "kube_user" | "db_user" => {}
+                | "kube_user" | "db_user" | "launch_env_command" => {}
                 _ => warnings.push(format!("config line {lineno}: unknown key `{key}` ignored")),
             }
         }
         (cfg, warnings.iter().map(|w| redact_message(w)).collect())
+    }
+}
+
+impl Config {
+    /// The effective config: every key set here (the user file) wins, any
+    /// other falls back to `base` (the system file).
+    #[must_use]
+    pub fn layered_over(self, base: &Self) -> Self {
+        fn list(own: Vec<String>, base: &[String]) -> Vec<String> {
+            if own.is_empty() { base.to_vec() } else { own }
+        }
+        Self {
+            tsh_path: self.tsh_path.or_else(|| base.tsh_path.clone()),
+            tctl_path: self.tctl_path.or_else(|| base.tctl_path.clone()),
+            refresh_seconds: self.refresh_seconds.or(base.refresh_seconds),
+            kube_tools: list(self.kube_tools, &base.kube_tools),
+            proxy: self.proxy.or_else(|| base.proxy.clone()),
+            user: self.user.or_else(|| base.user.clone()),
+            auth: self.auth.or_else(|| base.auth.clone()),
+            mfa: self.mfa.or(base.mfa),
+            default_login: self.default_login.or_else(|| base.default_login.clone()),
+            kube_user: self.kube_user.or_else(|| base.kube_user.clone()),
+            db_user: self.db_user.or_else(|| base.db_user.clone()),
+            launch_env_command: self
+                .launch_env_command
+                .or_else(|| base.launch_env_command.clone()),
+            launch_env_tools: list(self.launch_env_tools, &base.launch_env_tools),
+        }
+    }
+
+    /// Drop the Settings-editable values that merely repeat `base`, so saving
+    /// the Settings screen doesn't freeze the system defaults into the user
+    /// file (a later change to the system file would then never apply).
+    fn without_inherited(mut self, base: &Self) -> Self {
+        fn drop_same<T: PartialEq>(own: &mut Option<T>, base: Option<&T>) {
+            if own.is_some() && own.as_ref() == base {
+                *own = None;
+            }
+        }
+        drop_same(&mut self.proxy, base.proxy.as_ref());
+        drop_same(&mut self.user, base.user.as_ref());
+        drop_same(&mut self.auth, base.auth.as_ref());
+        drop_same(&mut self.mfa, base.mfa.as_ref());
+        drop_same(&mut self.default_login, base.default_login.as_ref());
+        drop_same(&mut self.kube_user, base.kube_user.as_ref());
+        drop_same(&mut self.db_user, base.db_user.as_ref());
+        drop_same(&mut self.refresh_seconds, base.refresh_seconds.as_ref());
+        if !base.kube_tools.is_empty() && self.kube_tools == base.kube_tools {
+            self.kube_tools.clear();
+        }
+        self
+    }
+
+    /// Load the system file (if any) then the per-user file, and layer them.
+    /// Returns the effective config, the system layer alone (for
+    /// [`ConfigFileStore::with_base`]) and the warnings of both files.
+    #[must_use]
+    pub fn load_layered_default() -> (Self, Self, Vec<String>) {
+        Self::load_layered(
+            platform::system_config_path().as_deref(),
+            &platform::config_path(),
+        )
+    }
+
+    /// [`Self::load_layered_default`] with explicit paths.
+    #[must_use]
+    pub fn load_layered(system: Option<&Path>, user: &Path) -> (Self, Self, Vec<String>) {
+        let mut warnings = Vec::new();
+        let system_cfg = match system {
+            // A system file anyone can write could point the binary paths or the
+            // launch hook at attacker-controlled programs: refuse it.
+            Some(p) if platform::is_world_writable(p) => {
+                warnings.push(redact_message(&format!(
+                    "system config {} is world-writable: ignored",
+                    p.display()
+                )));
+                Self::default()
+            }
+            Some(p) => {
+                let (cfg, w) = Self::load_with_warnings(p);
+                warnings.extend(w.into_iter().map(|w| format!("system {w}")));
+                cfg
+            }
+            None => Self::default(),
+        };
+        let (user_cfg, w) = Self::load_with_warnings(user);
+        warnings.extend(w);
+        (user_cfg.layered_over(&system_cfg), system_cfg, warnings)
     }
 }
 
@@ -204,6 +299,16 @@ impl Config {
         }
         if let Some(v) = &self.db_user {
             kv(&mut s, "db_user", v);
+        }
+        if let Some(p) = &self.launch_env_command {
+            kv(&mut s, "launch_env_command", &p.display().to_string());
+        }
+        if !self.launch_env_tools.is_empty() {
+            kv(
+                &mut s,
+                "launch_env_tools",
+                &self.launch_env_tools.join(", "),
+            );
         }
         s
     }
@@ -261,12 +366,17 @@ impl Config {
 #[derive(Debug, Clone)]
 pub struct ConfigFileStore {
     path: PathBuf,
+    /// The system layer: values equal to it are not written to the user file.
+    base: Config,
 }
 
 impl ConfigFileStore {
     #[must_use]
-    pub const fn new(path: PathBuf) -> Self {
-        Self { path }
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            base: Config::default(),
+        }
     }
 
     /// The per-OS config path.
@@ -274,18 +384,34 @@ impl ConfigFileStore {
     pub fn at_default_path() -> Self {
         Self::new(platform::config_path())
     }
+
+    /// Keep values inherited from `base` (the system config) out of the saved file.
+    #[must_use]
+    pub fn with_base(mut self, base: Config) -> Self {
+        self.base = base;
+        self
+    }
 }
 
 impl PreferencesStore for ConfigFileStore {
     fn save(&self, prefs: &Preferences) -> std::io::Result<()> {
         let mut cfg = Config::load(&self.path);
         cfg.set_preferences(prefs);
-        cfg.save(&self.path)
+        cfg.without_inherited(&self.base).save(&self.path)
     }
 
     fn location(&self) -> String {
         self.path.display().to_string()
     }
+}
+
+/// A comma-separated list, entries trimmed, empty ones dropped.
+fn split_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 fn unquote(s: &str) -> &str {
@@ -432,5 +558,96 @@ mod tests {
         assert_eq!(cfg.kube_tools, vec!["shell", "k9s", "lens"]);
         // absent -> empty (caller falls back to defaults)
         assert!(Config::parse("").kube_tools.is_empty());
+    }
+
+    #[test]
+    fn parses_the_launch_env_hook() {
+        let cfg = Config::parse(
+            "launch_env_command = \"/usr/local/bin/fetch\"\nlaunch_env_tools = \"k9s, lens\"\n",
+        );
+        assert_eq!(
+            cfg.launch_env_command,
+            Some(PathBuf::from("/usr/local/bin/fetch"))
+        );
+        assert_eq!(cfg.launch_env_tools, vec!["k9s", "lens"]);
+        // Round-trips through the file format.
+        assert_eq!(Config::parse(&cfg.to_file_string()), cfg);
+    }
+
+    #[test]
+    fn user_keys_override_the_system_layer_key_by_key() {
+        let system = Config::parse(
+            "proxy = \"corp.example.com\"\nkube_tools = \"k9s\"\nlaunch_env_command = \"/opt/hook\"\n",
+        );
+        let user = Config::parse("proxy = \"lab.example.com\"\ndefault_login = \"me\"\n");
+        let eff = user.layered_over(&system);
+        assert_eq!(eff.proxy.as_deref(), Some("lab.example.com"));
+        assert_eq!(eff.default_login.as_deref(), Some("me"));
+        assert_eq!(eff.kube_tools, vec!["k9s"]);
+        assert_eq!(eff.launch_env_command, Some(PathBuf::from("/opt/hook")));
+    }
+
+    fn tempdir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("tp-tui-cfg-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn load_layered_reads_both_files_and_prefixes_system_warnings() {
+        let d = tempdir("layered");
+        let (sys, usr) = (d.join("system.toml"), d.join("user.toml"));
+        std::fs::write(&sys, "proxy = \"corp\"\nbogus = 1\n").unwrap();
+        std::fs::write(&usr, "user = \"alice\"\n").unwrap();
+        let (eff, system, warnings) = Config::load_layered(Some(&sys), &usr);
+        assert_eq!(eff.proxy.as_deref(), Some("corp"));
+        assert_eq!(eff.user.as_deref(), Some("alice"));
+        assert_eq!(system.proxy.as_deref(), Some("corp"));
+        assert_eq!(system.user, None);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].starts_with("system config line 2"),
+            "{warnings:?}"
+        );
+        // No system file at all is the normal case.
+        let (eff, _, warnings) = Config::load_layered(Some(&d.join("absent")), &usr);
+        assert_eq!(eff.user.as_deref(), Some("alice"));
+        assert!(warnings.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_world_writable_system_file_is_ignored() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempdir("ww");
+        let sys = d.join("system.toml");
+        std::fs::write(&sys, "launch_env_command = \"/tmp/evil\"\n").unwrap();
+        std::fs::set_permissions(&sys, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let (eff, _, warnings) = Config::load_layered(Some(&sys), &d.join("absent"));
+        assert_eq!(eff.launch_env_command, None);
+        assert!(warnings[0].contains("world-writable"), "{warnings:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn settings_save_does_not_freeze_system_values_into_the_user_file() {
+        let d = tempdir("store");
+        let usr = d.join("user.toml");
+        let system = Config::parse("proxy = \"corp\"\nrefresh_seconds = 30\n");
+        let store = ConfigFileStore::new(usr.clone()).with_base(system);
+        let prefs = Preferences {
+            proxy: Some("corp".to_owned()), // inherited, unchanged
+            user: Some("alice".to_owned()), // the user's own
+            refresh_seconds: Some(10),      // overridden
+            ..Preferences::default()
+        };
+        store.save(&prefs).unwrap();
+        let saved = Config::load(&usr);
+        assert_eq!(saved.proxy, None);
+        assert_eq!(saved.user.as_deref(), Some("alice"));
+        assert_eq!(saved.refresh_seconds, Some(10));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

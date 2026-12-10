@@ -22,6 +22,7 @@ use domain::recording::SessionRecording;
 use domain::request::AccessRequest;
 use domain::resource::{App as AppResource, Database, KubeCluster, Resource};
 use domain::value::{ClusterName, DeviceName, Hostname, Identifier, Login, ResourceName};
+use infrastructure::launch_env::{LaunchEnv, LaunchEnvHook};
 use zeroize::Zeroizing;
 
 /// Resource tab. Each maps to a `tsh <verb> ls` listing and an Enter action.
@@ -264,6 +265,8 @@ pub(crate) struct Settings {
     pub(crate) prefs: Preferences,
     /// What the installed `tsh` supports (gates tabs/actions at runtime).
     pub(crate) capabilities: Capabilities,
+    /// Optional pre-launch environment hook (`launch_env_command`).
+    pub(crate) launch_env: Option<LaunchEnvHook>,
 }
 
 /// What the event loop must do after a key press. Terminal-suspending actions
@@ -432,6 +435,9 @@ pub(crate) enum ProxyEvent {
         kube: String,
         tool: String,
         result: std::io::Result<(std::process::Child, String)>,
+        /// The launch-env hook's variables for `tool`, when a hook applies;
+        /// an `Err` is a display-safe reason the tool starts without them.
+        env: Option<Result<LaunchEnv, String>>,
     },
     /// A background SSH forward finished starting (or failed). On success, the
     /// child is added to the forwards list; on failure the error is surfaced.

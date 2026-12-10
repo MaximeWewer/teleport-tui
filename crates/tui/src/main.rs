@@ -73,6 +73,7 @@ use domain::port::{AdminRepository, CapabilityProbe};
 use domain::value::{ClusterName, ResourceName};
 use infrastructure::capability::TshCapabilityProbe;
 use infrastructure::config::{Config, ConfigFileStore, default_kube_tools};
+use infrastructure::launch_env::{self, LaunchContext, LaunchEnvHook};
 use infrastructure::logging::NdjsonLogger;
 use infrastructure::platform::{locate_tctl, locate_tsh};
 use infrastructure::process::SystemCommandRunner;
@@ -105,7 +106,7 @@ fn main() -> ExitCode {
 }
 
 fn real_main() -> Result<(), String> {
-    let (config, mut warnings) = Config::load_default_with_warnings();
+    let (config, system_config, mut warnings) = Config::load_layered_default();
     let tsh: PathBuf = locate_tsh(config.tsh_path.clone()).map_err(|e| e.to_string())?;
     // tctl is optional - admin features degrade gracefully if it's absent. But
     // an explicit `tctl_path` that doesn't resolve is a config mistake: warn
@@ -144,12 +145,29 @@ fn real_main() -> Result<(), String> {
     if prefs.kube_tools.is_empty() {
         prefs.kube_tools = default_kube_tools();
     }
+    // Like `tctl_path`, the hook must be an absolute path to an existing file:
+    // anything else is a config mistake, reported instead of silently ignored.
+    let launch_env = config.launch_env_command.clone().and_then(|command| {
+        if command.is_absolute() && command.is_file() {
+            Some(LaunchEnvHook {
+                command,
+                tools: config.launch_env_tools.clone(),
+            })
+        } else {
+            warnings.push(redact_message(&format!(
+                "launch_env_command `{}` is not an absolute path to an existing file: hook disabled",
+                command.display()
+            )));
+            None
+        }
+    });
     let settings = app::Settings {
         prefs,
         // Probe the installed tsh once so the UI hides unsupported actions.
         capabilities: TshCapabilityProbe::new(SystemCommandRunner, tsh.clone()).probe(),
+        launch_env,
     };
-    let store = Box::new(ConfigFileStore::at_default_path());
+    let store = Box::new(ConfigFileStore::at_default_path().with_base(system_config));
     let mut application = App::new(repos, logger, store, run_id(), tsh, settings, false);
     application.warn_startup(&warnings);
     application.bootstrap();
@@ -333,13 +351,45 @@ fn handle_outcome(terminal: &mut Tui, app: &mut App, outcome: Outcome) -> bool {
             cluster,
             user,
             tool,
-        } => launch_in_background(app, &format!("Opening {tool} on {kube}…"), move |tsh| {
-            app::ProxyEvent::KubeReady {
-                result: proxy::start_kube_proxy(tsh, &kube, &cluster, user.as_ref()),
-                kube: kube.to_string(),
-                tool,
-            }
-        }),
+        } => {
+            let hook = app.launch_env.clone().filter(|h| h.applies_to(&tool));
+            launch_in_background(app, &format!("Opening {tool} on {kube}…"), move |tsh| {
+                // The helper (e.g. an API-key fetch) runs alongside the proxy start.
+                let env = hook.map(|hook| {
+                    let (tsh, kube, cluster, tool, user) = (
+                        tsh.to_path_buf(),
+                        kube.clone(),
+                        cluster.clone(),
+                        tool.clone(),
+                        user.clone(),
+                    );
+                    thread::spawn(move || {
+                        launch_env::run(
+                            &hook,
+                            &LaunchContext {
+                                kind: "kube",
+                                tool: &tool,
+                                cluster: cluster.as_str(),
+                                kube_cluster: kube.as_str(),
+                                kube_user: user.as_ref().map(domain::value::Identifier::as_str),
+                                tsh: &tsh,
+                            },
+                        )
+                    })
+                });
+                let result = proxy::start_kube_proxy(tsh, &kube, &cluster, user.as_ref());
+                let env = env.map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("launch_env_command crashed".to_owned()))
+                });
+                app::ProxyEvent::KubeReady {
+                    result,
+                    kube: kube.to_string(),
+                    tool,
+                    env,
+                }
+            });
+        }
         Outcome::OpenForward {
             cluster,
             user,
@@ -436,16 +486,31 @@ fn handle_proxy_event(terminal: &mut Tui, app: &mut App, ev: app::ProxyEvent) {
             Ok((child, url)) => app.attach_proxy(app::AppProxy::new(child, name, url, kind)),
             Err(e) => app.report_app_error(&e.to_string()),
         },
-        app::ProxyEvent::KubeReady { kube, tool, result } => match result {
+        app::ProxyEvent::KubeReady {
+            kube,
+            tool,
+            result,
+            env,
+        } => match result {
             Ok((mut child, kubeconfig)) => {
                 let (program, pargs) = proxy::tool_command(&tool);
                 let label = format!("Opening {tool} on {kube} (proxy ready)…");
+                // KUBECONFIG first; the hook can't set it (rejected when parsed).
+                let mut envs = vec![("KUBECONFIG", kubeconfig.as_str())];
+                let hook_error = match &env {
+                    Some(Ok(vars)) => {
+                        envs.extend(vars.pairs());
+                        None
+                    }
+                    Some(Err(e)) => Some(e.as_str()),
+                    None => None,
+                };
                 let r = ssh::run_interactive(
                     terminal,
                     Path::new(&program),
                     &pargs,
                     &label,
-                    &[("KUBECONFIG", kubeconfig.as_str())],
+                    &envs,
                     false,
                 );
                 // Stop the background kube proxy (and its process group) now the
@@ -454,6 +519,9 @@ fn handle_proxy_event(terminal: &mut Tui, app: &mut App, ev: app::ProxyEvent) {
                 match r {
                     Ok(status) if !status.success() => app.note_command_exit(status.code()),
                     _ => app.note_session_ended(),
+                }
+                if let Some(e) = hook_error {
+                    app.note_launch_env_failed(e);
                 }
             }
             Err(e) => app.report_app_error(&e.to_string()),

@@ -169,6 +169,41 @@ fn restrict(path: &Path, mode: u32) {
 )]
 fn restrict(_path: &Path, _mode: u32) {}
 
+/// Path of the optional system-wide config file.
+///
+/// Deployed by an administrator, read before (and overridden by) the per-user
+/// one:
+/// `/etc/teleport-tui/config.toml` on Linux/macOS,
+/// `%ProgramData%\teleport-tui\config.toml` on Windows.
+#[must_use]
+pub fn system_config_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("ProgramData")
+            .map(|d| PathBuf::from(d).join("teleport-tui").join("config.toml"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Some(PathBuf::from("/etc/teleport-tui/config.toml"))
+    }
+}
+
+/// Whether `path` exists and any user may write it (Unix mode `o+w`). Always
+/// `false` off Unix (ACLs are left to the administrator).
+#[must_use]
+pub fn is_world_writable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o002 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Path of the optional config file.
 #[must_use]
 pub fn config_path() -> PathBuf {
