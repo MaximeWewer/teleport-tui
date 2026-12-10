@@ -552,6 +552,10 @@ struct TerminalGuard;
 impl TerminalGuard {
     fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
+        // Guard first: if a setup step below fails, dropping it undoes the
+        // steps that did happen (raw mode included) instead of leaving the
+        // shell in raw mode.
+        let guard = Self;
         // Mouse capture lets the wheel scroll the lists. Trade-off: the terminal's
         // native click-drag text selection is intercepted, so copy/paste needs the
         // usual Shift-modifier. Disabled during any `tsh` handoff (see ssh.rs) so
@@ -565,7 +569,7 @@ impl TerminalGuard {
             EnableMouseCapture,
             EnableBracketedPaste
         )?;
-        Ok(Self)
+        Ok(guard)
     }
 }
 

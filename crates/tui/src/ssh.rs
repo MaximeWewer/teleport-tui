@@ -75,6 +75,23 @@ pub(crate) fn run_interactive(
     envs: &[(&str, &str)],
     pause_on_exit: bool,
 ) -> io::Result<ExitStatus> {
+    // Whatever happens while the terminal is handed over (a failed suspend,
+    // spawn or pause), always try to take it back: an early return would leave
+    // the TUI running on a cooked-mode main screen.
+    let outcome = suspend_and_run(program, args, envs, pause_on_exit);
+    let resumed = resume(terminal);
+    let status = outcome?;
+    resumed?;
+    Ok(status)
+}
+
+/// Hand the terminal to the child and wait for it (see [`run_interactive`]).
+fn suspend_and_run(
+    program: &Path,
+    args: &[String],
+    envs: &[(&str, &str)],
+    pause_on_exit: bool,
+) -> io::Result<ExitStatus> {
     // Drop raw mode for the child's cooked-mode prompt and return to the main
     // screen buffer, which is the one with scrollback (see the fn doc). Show the
     // cursor (ratatui hides it while rendering) so the child's shell/prompt
@@ -120,21 +137,24 @@ pub(crate) fn run_interactive(
         out.flush()?;
         wait_any_key()?;
     }
+    spawn
+}
 
-    // Resume the TUI regardless of the child's exit status: back into the
-    // alternate screen (the session's output stays behind in the main buffer's
-    // scrollback), then re-arm mouse capture - released for the child above - so
-    // the wheel scrolls the lists again.
-    enable_raw_mode()?;
-    execute!(
+/// Take the terminal back after a hand-off, regardless of the child's exit
+/// status: back into the alternate screen (the session's output stays behind
+/// in the main buffer's scrollback), then re-arm mouse capture - released for
+/// the child - so the wheel scrolls the lists again. Every step is attempted
+/// even if an earlier one fails; the first error is returned.
+fn resume(terminal: &mut Tui) -> io::Result<()> {
+    let raw = enable_raw_mode();
+    let screen = execute!(
         io::stdout(),
         EnterAlternateScreen,
         EnableMouseCapture,
         EnableBracketedPaste
-    )?;
-    terminal.clear()?;
-
-    spawn
+    );
+    let clear = terminal.clear();
+    raw.and(screen).and(clear)
 }
 
 /// The finished-command banner's status note: `ok`, `exit <code>`, or
@@ -234,28 +254,37 @@ pub(crate) fn play_recording(
         .stdin(Stdio::null())
         .spawn()?;
 
-    let status = loop {
+    let status = watch_replay(&mut child);
+    // `None` (stopped) or an error (terminal read failed): never leave the
+    // replay running behind the TUI.
+    if !matches!(status, Ok(Some(_))) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let cleared = terminal.clear();
+    let status = status?;
+    cleared?;
+    Ok(status)
+}
+
+/// Wait for the replay to finish (`Some`) or be stopped by a stop key or a
+/// SIGHUP/SIGTERM (`None`).
+fn watch_replay(child: &mut Child) -> io::Result<Option<ExitStatus>> {
+    loop {
         if let Some(st) = child.try_wait()? {
-            break Some(st); // finished on its own
+            return Ok(Some(st)); // finished on its own
         }
         if crate::signals::terminate_requested() {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None; // SIGHUP/SIGTERM: the TUI is shutting down
+            return Ok(None); // the TUI is shutting down
         }
         if event::poll(Duration::from_millis(80))?
             && let Event::Key(k) = event::read()?
             && k.kind == KeyEventKind::Press
             && is_stop_key(&k)
         {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None; // user-stopped
+            return Ok(None); // user-stopped
         }
-    };
-
-    terminal.clear()?;
-    Ok(status)
+    }
 }
 
 #[cfg(test)]
