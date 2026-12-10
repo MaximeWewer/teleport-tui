@@ -183,11 +183,42 @@ fn wait_child(child: &mut Child) -> io::Result<ExitStatus> {
             return Ok(status);
         }
         if crate::signals::terminate_requested() {
-            let _ = child.kill();
-            return child.wait();
+            return hang_up(child, HANGUP_GRACE);
         }
         sleep(Duration::from_millis(50));
     }
+}
+
+/// How long a hung-up interactive child gets to wind down before `SIGKILL`.
+const HANGUP_GRACE: Duration = Duration::from_secs(2);
+
+/// End an interactive child the way a closed terminal does: `SIGHUP` (plus
+/// `SIGCONT`, in case it is stopped), so a shell or `k9s` can pass the hang-up
+/// on to *its* children (jobs, plugins such as `HolmesGPT`) and exit cleanly. A
+/// bare `SIGKILL` would leave those grandchildren orphaned on a dead terminal,
+/// where a poorly written one spins a core. `SIGKILL` only follows if the child
+/// is still there after `grace`. Off Unix the child is killed directly.
+fn hang_up(child: &mut Child, grace: Duration) -> io::Result<ExitStatus> {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process};
+        // Still unreaped (the caller's `try_wait` saw it running): the pid is valid.
+        if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+            let _ = kill_process(pid, Signal::HUP);
+            let _ = kill_process(pid, Signal::CONT);
+        }
+        let deadline = std::time::Instant::now() + grace;
+        while std::time::Instant::now() < deadline {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            sleep(Duration::from_millis(20));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = grace;
+    let _ = child.kill();
+    child.wait()
 }
 
 /// Block until the user presses a key (any key), or a SIGHUP/SIGTERM arrives.
@@ -308,6 +339,35 @@ mod tests {
         assert!(!is_stop_key(&key(KeyCode::Char('c'), KeyModifiers::NONE)));
         assert!(!is_stop_key(&key(KeyCode::Char('Q'), KeyModifiers::SHIFT)));
         assert!(!is_stop_key(&key(KeyCode::Enter, KeyModifiers::NONE)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_up_child_exits_through_its_sighup_handler() {
+        // Like a shell: on SIGHUP it gets to clean up (here: exit 7).
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "trap 'exit 7' HUP; while :; do sleep 0.05; done"])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        sleep(Duration::from_millis(200)); // let the trap be installed
+        let status = hang_up(&mut child, Duration::from_secs(5)).unwrap();
+        assert_eq!(status.code(), Some(7));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_ignoring_sighup_is_killed_after_the_grace() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "trap '' HUP; sleep 30"])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        sleep(Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        let status = hang_up(&mut child, Duration::from_millis(300)).unwrap();
+        assert_eq!(status.code(), None, "killed by a signal");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[cfg(unix)]
