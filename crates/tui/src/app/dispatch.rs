@@ -551,6 +551,23 @@ impl Generations {
     }
 }
 
+/// What a serial background task (see [`Dispatcher::run_task`]) works with.
+struct TaskCtx {
+    repos: Arc<Repositories>,
+    profile_lock: Arc<Mutex<()>>,
+    generations: Arc<Generations>,
+}
+
+impl TaskCtx {
+    /// Hold [`Dispatcher::profile_lock`] (a poisoned lock is still usable: the
+    /// guarded state is the external `~/.tsh` profile, not memory).
+    fn lock_profile(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.profile_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// The concurrency seam. Owns the repository ports and the background job/proxy
 /// channels, and knows how to run a [`Job`] - inline in `synchronous` mode (for
 /// deterministic tests) or on a worker thread otherwise. Pulling this out keeps
@@ -681,18 +698,51 @@ impl Dispatcher {
         self.generations.prefetch.store(seq, Ordering::Release);
     }
 
+    /// The shared state a serial background task works with.
+    fn task_ctx(&self) -> TaskCtx {
+        TaskCtx {
+            repos: Arc::clone(&self.repos),
+            profile_lock: Arc::clone(&self.profile_lock),
+            generations: Arc::clone(&self.generations),
+        }
+    }
+
+    /// Run a serial background `task` - the one code path for tests and
+    /// production. In synchronous mode it runs inline and its emitted results
+    /// are returned for immediate application; otherwise it runs on its own
+    /// thread and each emitted result lands on the job channel as it is
+    /// produced (so a fan-out streams cluster by cluster).
+    fn run_task(
+        &self,
+        task: impl FnOnce(&TaskCtx, &mut dyn FnMut(u64, JobResult)) + Send + 'static,
+    ) -> Vec<(u64, JobResult)> {
+        let ctx = self.task_ctx();
+        if self.synchronous {
+            let mut out = Vec::new();
+            task(&ctx, &mut |seq, result| out.push((seq, result)));
+            return out;
+        }
+        let tx = self.job_tx.clone();
+        std::thread::spawn(move || {
+            // Keep going even if a send fails (app exiting).
+            task(&ctx, &mut |seq, result| {
+                let _ = tx.send((seq, result));
+            });
+        });
+        Vec::new()
+    }
+
     /// Run a single-cluster admin (`tctl`) job against `cluster` by re-keying the
     /// profile to it first (`tsh login --proxy`), then restoring `root`. `tctl`
     /// has no cluster flag - it targets whatever cluster `~/.tsh` currently points
     /// at - so without this a scoped admin listing would hit a leaf profile (the
-    /// UI's cluster selection does not re-key the profile) and error. Runs on a
-    /// dedicated thread under [`profile_lock`], serialised against the admin
-    /// fan-out and the after-action restore so the shared profile can't be flipped
-    /// mid-listing. Restoring to root (not the leaf) leaves the profile where the
-    /// follow-up admin *actions* (`tokens add`, `users add`, …) also work. The
-    /// listing's `JobResult` type is unchanged; only its execution is wrapped. A job
-    /// superseded by a newer tab request while it waited for the lock is skipped
-    /// ([`run_scoped_if_latest`]).
+    /// UI's cluster selection does not re-key the profile) and error. Runs under
+    /// [`profile_lock`], serialised against the admin fan-out and the
+    /// after-action restore so the shared profile can't be flipped mid-listing.
+    /// Restoring to root (not the leaf) leaves the profile where it rests between
+    /// operations. A job superseded by a newer tab request while it waited for
+    /// the lock is skipped ([`run_scoped_if_latest`]), as is one whose profile
+    /// was switched meanwhile.
     ///
     /// [`profile_lock`]: Dispatcher::profile_lock
     pub(super) fn spawn_admin_scoped(
@@ -706,42 +756,27 @@ impl Dispatcher {
         if !self.generations.profile_is(generation) {
             return Vec::new();
         }
-        if self.synchronous {
-            return run_scoped_if_latest(
-                &self.repos,
-                &self.generations.tab,
-                seq,
-                job,
-                &cluster,
-                &root,
-            )
-            .into_iter()
-            .map(|r| (seq, r))
-            .collect();
-        }
-        let repos = Arc::clone(&self.repos);
-        let tx = self.job_tx.clone();
-        let profile_lock = Arc::clone(&self.profile_lock);
-        let generations = Arc::clone(&self.generations);
-        std::thread::spawn(move || {
-            // Switch, read and restore root all inside the critical section (see
-            // spawn_admin_stream). A job superseded while it waited for the lock
-            // does none of it.
+        self.run_task(move |ctx, emit| {
+            // Switch, read and restore root all inside the critical section.
             let results = {
-                let _guard = profile_lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if generations.profile_is(generation) {
-                    run_scoped_if_latest(&repos, &generations.tab, seq, job, &cluster, &root)
+                let _guard = ctx.lock_profile();
+                if ctx.generations.profile_is(generation) {
+                    run_scoped_if_latest(
+                        &ctx.repos,
+                        &ctx.generations.tab,
+                        seq,
+                        job,
+                        &cluster,
+                        &root,
+                    )
                 } else {
-                    Vec::new() // the profile was switched while this job waited
+                    Vec::new()
                 }
             };
             for result in results {
-                let _ = tx.send((seq, result));
+                emit(seq, result);
             }
-        });
-        Vec::new()
+        })
     }
 
     /// Run an admin *action* (`tctl tokens add/rm`, `users add/reset`) against
@@ -758,43 +793,26 @@ impl Dispatcher {
         cluster: ClusterName,
         root: ClusterName,
     ) -> Vec<(u64, JobResult)> {
-        if self.synchronous {
-            if !self.generations.profile_is(generation) {
-                return Vec::new();
-            }
-            return run_scoped(&self.repos, job, &cluster, &root)
-                .into_iter()
-                .map(|r| (generation, r))
-                .collect();
-        }
-        let repos = Arc::clone(&self.repos);
-        let tx = self.job_tx.clone();
-        let profile_lock = Arc::clone(&self.profile_lock);
-        let generations = Arc::clone(&self.generations);
-        std::thread::spawn(move || {
+        self.run_task(move |ctx, emit| {
             let results = {
-                let _guard = profile_lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if generations.profile_is(generation) {
-                    run_scoped(&repos, job, &cluster, &root)
+                let _guard = ctx.lock_profile();
+                if ctx.generations.profile_is(generation) {
+                    run_scoped(&ctx.repos, job, &cluster, &root)
                 } else {
                     Vec::new()
                 }
             };
             for result in results {
-                let _ = tx.send((generation, result));
+                emit(generation, result);
             }
-        });
-        Vec::new()
+        })
     }
 
     /// All-clusters admin fan-out, **streamed serially**: `tctl` has no cluster
-    /// flag, so we re-select each cluster in turn (one thread - a parallel switch
+    /// flag, so we re-select each cluster in turn (one task - a parallel switch
     /// would race), but emit one `AggregateAdmin` result *per cluster* as it
     /// finishes so the reachable clusters (root first) render without waiting for
-    /// the leaves. The root profile is restored at the end. In synchronous mode
-    /// the per-cluster results are returned for inline application (tests).
+    /// the leaves. Root is restored after each cluster.
     pub(super) fn spawn_admin_stream(
         &self,
         seq: u64,
@@ -803,71 +821,42 @@ impl Dispatcher {
         clusters: Vec<ClusterContext>,
         root: ClusterName,
     ) -> Vec<(u64, JobResult)> {
-        if self.synchronous {
-            let mut out = Vec::new();
-            for ctx in &clusters {
-                if !self.generations.profile_is(generation) {
-                    break;
-                }
-                let rows = admin_cluster_rows(&self.repos, tab, ctx);
-                let restore = restore_root(&self.repos, &root);
-                out.push((
-                    seq,
-                    JobResult::AggregateAdmin {
-                        tab,
-                        cluster: ctx.name.clone(),
-                        rows,
-                    },
-                ));
-                out.extend(restore.map(|r| (seq, r)));
-            }
-            return out;
-        }
-        let repos = Arc::clone(&self.repos);
-        let tx = self.job_tx.clone();
-        let profile_lock = Arc::clone(&self.profile_lock);
-        let generations = Arc::clone(&self.generations);
-        std::thread::spawn(move || {
-            for ctx in &clusters {
-                let cluster = ctx.name.clone();
+        self.run_task(move |ctx, emit| {
+            for cluster_ctx in &clusters {
+                let cluster = cluster_ctx.name.clone();
                 // Hold the profile lock across the whole switch→read→restore, so a
-                // second concurrent fan-out (or a `spawn_after_action` restore)
-                // can't flip the global profile mid-listing and make this `tctl`
-                // read return another cluster's rows.
+                // second concurrent fan-out (or an after-action restore) can't flip
+                // the global profile mid-listing and make this `tctl` read return
+                // another cluster's rows.
                 let (rows, restore) = {
-                    let _guard = profile_lock
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _guard = ctx.lock_profile();
                     // Another proxy's profile is active now: these clusters (and
                     // this root) belong to the old one, so stop here.
-                    if !generations.profile_is(generation) {
+                    if !ctx.generations.profile_is(generation) {
                         break;
                     }
-                    let rows = admin_cluster_rows(&repos, tab, ctx);
+                    let rows = admin_cluster_rows(&ctx.repos, tab, cluster_ctx);
                     // Restore root while still holding the lock - the active profile
                     // is then only ever on a leaf inside this critical section. So
                     // if the app exits mid-fan (worker thread killed), the profile
                     // is left on root, not stranded on a leaf (which would break
                     // every later tsh/tctl call).
-                    (rows, restore_root(&repos, &root))
+                    (rows, restore_root(&ctx.repos, &root))
                 };
-                // Keep going even if a send fails (app exiting).
-                let _ = tx.send((seq, JobResult::AggregateAdmin { tab, cluster, rows }));
+                emit(seq, JobResult::AggregateAdmin { tab, cluster, rows });
                 if let Some(failed) = restore {
-                    let _ = tx.send((seq, failed));
+                    emit(seq, failed);
                 }
             }
-        });
-        Vec::new()
+        })
     }
 
     /// Post-interactive refresh, off the UI thread. Optionally restores the root
-    /// profile first (a global `~/.tsh` mutation → taken under [`profile_lock`],
-    /// serialised against [`Dispatcher::spawn_admin_stream`]), then re-reads
-    /// status and - when the action was a login/logout (`reload_topology`) - the
-    /// topology and admin probe. The restore is ordered *before* the reads by
-    /// running them on one worker thread, so the blocking `tsh login --proxy`
-    /// re-key never freezes the UI. Synchronous mode applies the results inline.
+    /// profile first, then re-reads status and - when the action was a
+    /// login/logout (`reload_topology`) - the topology and admin probe. The
+    /// restore and the reads all go through the active profile, so they run in
+    /// one [`profile_lock`] critical section (a fan-out can't re-key the profile
+    /// to a leaf in between), in order, without freezing the UI.
     ///
     /// [`profile_lock`]: Dispatcher::profile_lock
     ///
@@ -879,49 +868,21 @@ impl Dispatcher {
         restore_root: Option<ClusterName>,
         reload_topology: bool,
     ) -> Vec<(u64, JobResult)> {
-        if self.synchronous {
+        self.run_task(move |ctx, emit| {
+            let _guard = ctx.lock_profile();
             let failed = restore_root
-                .as_ref()
-                .filter(|_| self.generations.profile_is(generation))
-                .and_then(|root| self::restore_root(&self.repos, root));
-            let mut out = vec![(generation, run_job(&self.repos, Job::Status))];
+                .filter(|_| ctx.generations.profile_is(generation))
+                .and_then(|root| self::restore_root(&ctx.repos, &root));
+            emit(generation, run_job(&ctx.repos, Job::Status));
             if reload_topology {
-                out.push((generation, run_job(&self.repos, Job::Clusters)));
-                out.push((generation, run_job(&self.repos, Job::AdminProbe)));
-            }
-            // Reported last so the refresh's own status doesn't hide it.
-            out.extend(failed.map(|r| (generation, r)));
-            return out;
-        }
-        let repos = Arc::clone(&self.repos);
-        let tx = self.job_tx.clone();
-        let profile_lock = Arc::clone(&self.profile_lock);
-        let generations = Arc::clone(&self.generations);
-        std::thread::spawn(move || {
-            // The restore and the profile reads after it all go through the
-            // active profile: one critical section, so a fan-out can't re-key
-            // it to a leaf in between.
-            let _guard = profile_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let failed = restore_root.and_then(|root| {
-                if generations.profile_is(generation) {
-                    self::restore_root(&repos, &root)
-                } else {
-                    None
-                }
-            });
-            let _ = tx.send((generation, run_job(&repos, Job::Status)));
-            if reload_topology {
-                let _ = tx.send((generation, run_job(&repos, Job::Clusters)));
-                let _ = tx.send((generation, run_job(&repos, Job::AdminProbe)));
+                emit(generation, run_job(&ctx.repos, Job::Clusters));
+                emit(generation, run_job(&ctx.repos, Job::AdminProbe));
             }
             // Reported last so the refresh's own status doesn't hide it.
             if let Some(failed) = failed {
-                let _ = tx.send((generation, failed));
+                emit(generation, failed);
             }
-        });
-        Vec::new()
+        })
     }
 
     /// Publish `generation` as the current profile: queued profile-keyed jobs
@@ -945,30 +906,17 @@ impl Dispatcher {
         generation: u64,
         proxy: ProxyAddr,
     ) -> Vec<(u64, JobResult)> {
-        let switch = move |repos: &Repositories, generations: &Generations, proxy: ProxyAddr| {
-            let result = SwitchProfile::new(repos.auth.as_ref()).execute(&proxy);
-            if result.is_ok() {
-                generations.profile.store(generation, Ordering::Release);
-            }
-            (generation, JobResult::ProfileSwitched { proxy, result })
-        };
-        if self.synchronous {
-            return vec![switch(&self.repos, &self.generations, proxy)];
-        }
-        let repos = Arc::clone(&self.repos);
-        let tx = self.job_tx.clone();
-        let profile_lock = Arc::clone(&self.profile_lock);
-        let generations = Arc::clone(&self.generations);
-        std::thread::spawn(move || {
-            let done = {
-                let _guard = profile_lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                switch(&repos, &generations, proxy)
+        self.run_task(move |ctx, emit| {
+            let result = {
+                let _guard = ctx.lock_profile();
+                let result = SwitchProfile::new(ctx.repos.auth.as_ref()).execute(&proxy);
+                if result.is_ok() {
+                    ctx.generations.profile.store(generation, Ordering::Release);
+                }
+                result
             };
-            let _ = tx.send(done);
-        });
-        Vec::new()
+            emit(generation, JobResult::ProfileSwitched { proxy, result });
+        })
     }
 
     /// Drain all finished background jobs (FIFO), non-blocking.
