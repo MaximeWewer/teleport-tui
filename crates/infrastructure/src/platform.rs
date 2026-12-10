@@ -191,6 +191,13 @@ pub fn system_config_path() -> Option<PathBuf> {
 /// Whether `path` exists and any user may write it (Unix mode `o+w`). Always
 /// `false` off Unix (ACLs are left to the administrator).
 #[must_use]
+#[cfg_attr(
+    not(unix),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "constant off Unix; must keep the non-const Unix signature"
+    )
+)]
 pub fn is_world_writable(path: &Path) -> bool {
     #[cfg(unix)]
     {
