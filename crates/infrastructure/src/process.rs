@@ -9,6 +9,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Upper bound on how long a single read-path CLI call may run before it is
@@ -94,6 +95,17 @@ pub fn run_with_env(
     envs: &[(&str, &str)],
     timeout: Duration,
 ) -> std::io::Result<CommandOutcome> {
+    run_in(&CHILDREN, req, envs, timeout)
+}
+
+/// [`run_with_env`] with its child listed in `registry` (a parameter so tests
+/// can use a private one).
+fn run_in(
+    registry: &ChildRegistry,
+    req: &CommandRequest,
+    envs: &[(&str, &str)],
+    timeout: Duration,
+) -> std::io::Result<CommandOutcome> {
     // No shell (argv vector). `stdin` is detached so a read-path command can
     // never block on - or steal keystrokes from - the terminal the TUI owns on
     // another thread. `LC_ALL=C` pins tsh's human-readable messages to the
@@ -105,76 +117,72 @@ pub fn run_with_env(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // Own process group: any helper the command forks (which inherits our pipes)
-    // can be killed together with it.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = cmd.spawn()?;
+    // Own process group (any helper the command forks, which inherits our
+    // pipes, dies with it), and listed so the TUI's exit kills it even while
+    // this worker is still waiting: being out of the terminal's foreground
+    // group, it would not get the terminal's SIGHUP and could outlive the TUI.
+    let mut child = registry.spawn(&mut cmd)?;
 
     // Drain both pipes on their own threads: a command whose output fills the
     // pipe buffer would otherwise block on write and never exit while we wait.
     let out_rx = drain(child.stdout.take());
     let err_rx = drain(child.stderr.take());
 
-    // Wait with a deadline; kill a command that overruns so its worker frees.
-    // A `try_wait` error kills it too, rather than returning with it running.
+    // Wait with a deadline. The exit is only *peeked* ([`has_exited`]): the
+    // child stays unreaped - its pid, also its group id, can't be recycled -
+    // until the group is no longer needed below.
     let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Ok(st),
-            Ok(None) if Instant::now() >= deadline => {
-                break Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "command timed out",
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => break Err(e),
+    let exited = loop {
+        if has_exited(&mut child) {
+            break true;
         }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     };
-    if status.is_err() {
-        kill_tree(&mut child);
+    if !exited {
+        // Overran: kill the whole group so the worker frees.
+        registry.stop(&mut child);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "command timed out",
+        ));
     }
 
     // The readers finish at EOF, i.e. once every holder of the pipes' write end
     // is gone. That is normally the command itself, but a helper it forked may
-    // outlive it with the pipes inherited. Once the command has exited, give
-    // such a helper only a short grace (not the rest of the timeout) to close
-    // them, then kill the group and keep the output. Never block unbounded on a
-    // reader - if one is still stuck (a helper escaped the group) it is
-    // abandoned rather than hanging the worker.
-    let readers_deadline = if status.is_ok() {
-        deadline.min(Instant::now() + EXIT_GRACE)
-    } else {
-        deadline
-    };
-    let (stdout, stderr) = match (
+    // outlive it with the pipes inherited. Give such a helper only a short grace
+    // (not the rest of the timeout) to close them, then kill the group and keep
+    // the output. Never block unbounded on a reader - if one is still stuck (a
+    // helper escaped the group) it is abandoned rather than hanging the worker.
+    let readers_deadline = deadline.min(Instant::now() + EXIT_GRACE);
+    let outputs = match (
         recv_until(&out_rx, readers_deadline),
         recv_until(&err_rx, readers_deadline),
     ) {
-        (Some(out), Some(err)) => (out, err),
+        (Some(out), Some(err)) => Some((out, err)),
         (out, err) => {
-            kill_tree(&mut child);
+            kill_process_tree(child.id());
             let grace = Instant::now() + READER_GRACE;
             match (
                 out.or_else(|| recv_until(&out_rx, grace)),
                 err.or_else(|| recv_until(&err_rx, grace)),
             ) {
-                (Some(out), Some(err)) => (out, err),
-                _ => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "command output did not close",
-                    ));
-                }
+                (Some(out), Some(err)) => Some((out, err)),
+                _ => None,
             }
         }
     };
-
-    let status = status?;
+    // Unlist, then reap (the exit status is ready: this does not block).
+    registry.forget(child.id());
+    let status = child.wait()?;
+    let Some((stdout, stderr)) = outputs else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "command output did not close",
+        ));
+    };
     Ok(CommandOutcome {
         status: status.code(),
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
@@ -206,14 +214,6 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
 fn recv_until(rx: &Receiver<Vec<u8>>, deadline: Instant) -> Option<Vec<u8>> {
     rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .ok()
-}
-
-/// Kill the command's whole process tree ([`kill_process_tree`]), then the
-/// command itself, and reap it. Errors (already gone) are ignored.
-fn kill_tree(child: &mut Child) {
-    kill_process_tree(child.id());
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 /// Forcibly kill every process descended from `pid`, a still-unreaped child
@@ -249,6 +249,144 @@ pub fn kill_process_tree(pid: u32) {
     #[cfg(not(any(unix, windows)))]
     let _ = pid;
 }
+
+/// Put `cmd`'s child in its **own process group** (leader = the child).
+///
+/// Its whole tree can then be killed together ([`kill_process_tree`]): `tsh` may fork
+/// helpers, which a kill of the direct child alone would orphan. It also keeps
+/// the child out of the terminal's foreground group, so a Ctrl-C typed in the
+/// TUI never reaches it. No-op off Unix (`taskkill /T` walks the tree instead).
+#[cfg_attr(
+    not(unix),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "empty off Unix; must keep the non-const Unix signature"
+    )
+)]
+pub fn own_group(cmd: &mut Command) -> &mut Command {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd
+}
+
+/// Whether `child` has exited, **without reaping it**.
+///
+/// On Unix this peeks with `waitid(WNOWAIT)`: the dead child stays a zombie, so
+/// its pid - which is also its process group id - can't be recycled for an
+/// unrelated process before the group is signalled (a helper may outlive the
+/// leader) and the child is reaped. Off Unix `try_wait` is used: Windows keeps
+/// the pid reserved while the `Child`'s handle is open.
+pub fn has_exited(child: &mut Child) -> bool {
+    #[cfg(all(unix, not(target_os = "openbsd")))]
+    {
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+        i32::try_from(child.id())
+            .ok()
+            .and_then(Pid::from_raw)
+            .is_some_and(|pid| {
+                matches!(
+                    waitid(
+                        WaitId::Pid(pid),
+                        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+                    ),
+                    Ok(Some(_))
+                )
+            })
+    }
+    #[cfg(not(all(unix, not(target_os = "openbsd"))))]
+    {
+        matches!(child.try_wait(), Ok(Some(_)))
+    }
+}
+
+/// Pids of the live background children: CLI reads, launch hooks, proxies,
+/// forwards.
+///
+/// Each is the leader of its own process group ([`own_group`]). A worker thread blocked on a child owns its `Child`, and quitting just
+/// abandons that thread (std's `Child` drop doesn't kill), so nothing else
+/// could reach those children: [`ChildRegistry::shutdown`] kills every group
+/// still listed.
+///
+/// A pid stays listed until its owner reaps it, so it cannot have been
+/// recycled for an unrelated process when the shutdown signals it.
+#[derive(Debug)]
+pub struct ChildRegistry(Mutex<Tracked>);
+
+#[derive(Debug)]
+struct Tracked {
+    /// Set by [`ChildRegistry::shutdown`]: a worker still retrying after it
+    /// must not start a fresh child nobody would stop.
+    closed: bool,
+    pids: Vec<u32>,
+}
+
+impl ChildRegistry {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(Mutex::new(Tracked {
+            closed: false,
+            pids: Vec::new(),
+        }))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Tracked> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Spawn `cmd` in its own process group and list it. Spawning under the lock
+    /// means a concurrent [`Self::shutdown`] either sees the child or refuses it.
+    ///
+    /// # Errors
+    /// Returns an error once shut down, or if the spawn fails.
+    pub fn spawn(&self, cmd: &mut Command) -> std::io::Result<Child> {
+        let mut tracked = self.lock();
+        if tracked.closed {
+            return Err(std::io::Error::other("shutting down"));
+        }
+        let child = own_group(cmd).spawn()?;
+        tracked.pids.push(child.id());
+        // End of the critical section: the child is listed, so a shutdown
+        // taking the lock from here on will see it.
+        drop(tracked);
+        Ok(child)
+    }
+
+    /// Drop `pid` from the list (the caller is about to reap it).
+    pub fn forget(&self, pid: u32) {
+        self.lock().pids.retain(|&p| p != pid);
+    }
+
+    /// Stop a listed child: unlist it, kill its whole tree (signalled before
+    /// reaping, while the pid is still valid), then kill and reap it.
+    pub fn stop(&self, child: &mut Child) {
+        self.forget(child.id());
+        kill_process_tree(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Refuse further spawns and kill the process tree of every listed child.
+    pub fn shutdown(&self) {
+        let mut tracked = self.lock();
+        tracked.closed = true;
+        for pid in tracked.pids.drain(..) {
+            kill_process_tree(pid);
+        }
+    }
+}
+
+impl Default for ChildRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Every background child of this process (see [`ChildRegistry`]). The TUI
+/// calls [`ChildRegistry::shutdown`] on it once, as it exits.
+pub static CHILDREN: ChildRegistry = ChildRegistry::new();
 
 #[cfg(test)]
 mod request_tests {
@@ -393,5 +531,105 @@ mod tests {
         assert_eq!(out.status, Some(3));
         assert_eq!(out.stdout, "out\n");
         assert_eq!(out.stderr, "err\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn registry_shutdown_kills_tracked_groups_and_refuses_new_spawns() {
+        use super::ChildRegistry;
+        use std::io::{BufRead, BufReader};
+        use std::path::Path;
+        use std::process::{Command, Stdio};
+        use std::thread::sleep;
+        use std::time::Duration;
+
+        // A local registry: shutting down the global one would break other tests.
+        let registry = ChildRegistry::new();
+        let mut child = registry
+            .spawn(
+                Command::new("sh")
+                    .args(["-c", "sleep 30 & echo $!; sleep 30"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null()),
+            )
+            .expect("spawn sh");
+        let stdout = child.stdout.take().expect("stdout");
+        let mut line = String::new();
+        BufReader::new(stdout)
+            .read_line(&mut line)
+            .expect("read grandchild pid");
+        let gpid: u32 = line.trim().parse().expect("grandchild pid");
+        let alive = format!("/proc/{gpid}");
+        assert!(Path::new(&alive).exists(), "grandchild should start alive");
+
+        // As if a worker thread still held `child` when the TUI quit.
+        registry.shutdown();
+
+        let status = child.wait().expect("reap leader");
+        assert!(!status.success(), "leader should have been killed");
+        let gone = (0..100).any(|_| {
+            if Path::new(&alive).exists() {
+                sleep(Duration::from_millis(20));
+                false
+            } else {
+                true
+            }
+        });
+        assert!(gone, "grandchild {gpid} should die with the group");
+        assert!(
+            registry.spawn(&mut Command::new("true")).is_err(),
+            "no new child once shut down"
+        );
+    }
+
+    #[test]
+    fn a_finished_command_is_unlisted() {
+        let registry = super::ChildRegistry::new();
+        let out = super::run_in(&registry, &sh("echo ok"), &[], Duration::from_secs(5)).unwrap();
+        assert_eq!(out.stdout.trim(), "ok");
+        assert!(
+            registry.lock().pids.is_empty(),
+            "reaped child must be unlisted"
+        );
+    }
+
+    // The TUI exits while a worker still waits on a wedged command (a `tsh`
+    // stuck on the network): the shutdown must kill it and its helpers rather
+    // than leave them running after the TUI is gone.
+    #[test]
+    fn shutdown_kills_a_command_a_worker_is_still_waiting_on() {
+        let registry = std::sync::Arc::new(super::ChildRegistry::new());
+        let worker = {
+            let registry = std::sync::Arc::clone(&registry);
+            std::thread::spawn(move || {
+                super::run_in(
+                    &registry,
+                    &sh("sleep 100 & sleep 100"),
+                    &[],
+                    Duration::from_secs(60),
+                )
+            })
+        };
+        // Wait until the command is listed, then shut down.
+        let listed = (0..250).any(|_| {
+            let n = registry.lock().pids.len();
+            if n == 0 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            n > 0
+        });
+        assert!(listed, "the command should be listed while it runs");
+        let started = Instant::now();
+        registry.shutdown();
+        let result = worker.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the worker should return promptly, took {:?}",
+            started.elapsed()
+        );
+        // Killed by a signal: no exit code.
+        assert_eq!(result.unwrap().status, None);
+        assert_eq!(registry.lock().pids, [] as [u32; 0]);
     }
 }
