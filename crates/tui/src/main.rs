@@ -106,6 +106,10 @@ fn main() -> ExitCode {
 }
 
 fn real_main() -> Result<(), String> {
+    // From the first spawn on (the tsh probe, the bootstrap reads), any way out
+    // of here - an early error, a panic unwinding the UI thread - kills the
+    // background children still running; a normal exit does it in `run` too.
+    let _children = ChildrenGuard;
     let (config, system_config, mut warnings) = Config::load_layered_default();
     let tsh: PathBuf = locate_tsh(config.tsh_path.clone()).map_err(|e| e.to_string())?;
     // tctl is optional - admin features degrade gracefully if it's absent. But
@@ -181,6 +185,16 @@ fn real_main() -> Result<(), String> {
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
     run(&mut terminal, &mut application, refresh).map_err(|e| e.to_string())
+}
+
+/// Kills every background child on drop (see [`proxy::shutdown`]). Idempotent,
+/// so it is harmless after `run` already did it.
+struct ChildrenGuard;
+
+impl Drop for ChildrenGuard {
+    fn drop(&mut self) {
+        proxy::shutdown();
+    }
 }
 
 /// Run the event loop, then - however it ended - stop the background proxy
