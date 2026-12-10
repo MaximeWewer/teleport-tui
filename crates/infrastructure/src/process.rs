@@ -208,22 +208,46 @@ fn recv_until(rx: &Receiver<Vec<u8>>, deadline: Instant) -> Option<Vec<u8>> {
         .ok()
 }
 
-/// SIGKILL the command's whole process group (Unix), then the command itself,
-/// and reap it. Errors (already gone) are ignored. Off Unix only the direct
-/// child is killed.
+/// Kill the command's whole process tree ([`kill_process_tree`]), then the
+/// command itself, and reap it. Errors (already gone) are ignored.
 fn kill_tree(child: &mut Child) {
+    kill_process_tree(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Forcibly kill every process descended from `pid`, a still-unreaped child
+/// spawned as its own process-group leader. Errors (already gone) are ignored.
+///
+/// - **Unix**: `SIGKILL` to the process group (the leader's pgid is its pid),
+///   which also reaches helpers that outlived the leader.
+/// - **Windows**: `taskkill /T /F /PID <pid>`, run by absolute path (no `PATH`
+///   lookup), which walks the parent→child tree from the leader. No `unsafe`
+///   Job Object needed (the workspace forbids `unsafe`); the trade-off is that
+///   a helper whose parent already exited is no longer reachable from the tree.
+pub fn kill_process_tree(pid: u32) {
     #[cfg(unix)]
     {
-        // The leader's pgid equals its pid (`process_group(0)` at spawn).
-        if let Some(pgid) = i32::try_from(child.id())
+        if let Some(pgid) = i32::try_from(pid)
             .ok()
             .and_then(rustix::process::Pid::from_raw)
         {
             let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    #[cfg(windows)]
+    {
+        let system_root = std::env::var_os("SystemRoot")
+            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        let _ = Command::new(system_root.join("System32").join("taskkill.exe"))
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = pid;
 }
 
 #[cfg(test)]

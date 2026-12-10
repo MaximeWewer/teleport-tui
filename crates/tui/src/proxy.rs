@@ -538,29 +538,11 @@ pub(crate) fn shutdown() {
     CHILDREN.shutdown();
 }
 
-/// SIGKILL the process group led by `pid`. Errors (already gone) are ignored.
-/// Off Unix there is no process-group signal without extra dependencies, so
-/// this is a no-op; the direct child is still killed by [`stop_child`].
-#[cfg_attr(
-    not(unix),
-    expect(
-        clippy::missing_const_for_fn,
-        reason = "empty off Unix; must keep the non-const Unix signature"
-    )
-)]
+/// Kill the process tree led by `pid` (see
+/// [`infrastructure::process::kill_process_tree`]: the process group on Unix,
+/// `taskkill /T` on Windows). Errors (already gone) are ignored.
 fn kill_group(pid: u32) {
-    #[cfg(unix)]
-    {
-        // The leader's pgid equals its pid.
-        if let Some(pgid) = i32::try_from(pid)
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-        {
-            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
+    infrastructure::process::kill_process_tree(pid);
 }
 
 /// Stop a background proxy child **and its whole process group**, then reap it.
