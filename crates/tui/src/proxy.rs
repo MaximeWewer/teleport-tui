@@ -372,7 +372,9 @@ fn local_forward_port(spec: &str) -> Option<u16> {
     let parts: Vec<&str> = spec.split(':').collect();
     match parts.as_slice() {
         [port, _host, _hostport] => port.parse().ok(),
-        [bind, port, _host, _hostport] if matches!(*bind, "127.0.0.1" | "localhost" | "::1") => {
+        // IPv4 loopback only: the readiness probe connects to 127.0.0.1. (An
+        // IPv6 `[::1]` bind splits into more parts and is treated as non-local.)
+        [bind, port, _host, _hostport] if matches!(*bind, "127.0.0.1" | "localhost") => {
             port.parse().ok()
         }
         _ => None,
@@ -892,6 +894,8 @@ mod tests {
         // Non-local bind: can't confirm by connecting → None.
         assert_eq!(local_forward_port("0.0.0.0:9090:db:5432"), None);
         assert_eq!(local_forward_port("192.168.1.5:9090:db:5432"), None);
+        // IPv6 loopback can't be probed over 127.0.0.1 → None.
+        assert_eq!(local_forward_port("[::1]:9090:db:5432"), None);
         // Malformed → None.
         assert_eq!(local_forward_port("nonsense"), None);
     }
