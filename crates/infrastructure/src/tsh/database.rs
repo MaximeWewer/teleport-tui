@@ -65,7 +65,10 @@ mod tests {
         let dbs = parse_databases(include_str!("../../tests/fixtures/databases.json")).unwrap();
         assert_eq!(dbs.len(), 2);
         assert_eq!(dbs[0].protocol, "postgres");
-        assert!(dbs[1].labels.is_empty());
+        assert_eq!(
+            dbs[1].labels,
+            [] as [(std::string::String, std::string::String); 0]
+        );
     }
 
     #[test]

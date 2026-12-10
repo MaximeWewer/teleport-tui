@@ -459,10 +459,9 @@ mod tests {
         assert!(warnings[1].contains("soon"));
         assert!(warnings[2].contains("line 4"));
         // A valid file, including `refresh_seconds = 0` (disabled), is quiet.
-        assert!(
-            Config::parse_with_warnings("refresh_seconds = 0\n")
-                .1
-                .is_empty()
+        assert_eq!(
+            Config::parse_with_warnings("refresh_seconds = 0\n").1,
+            [] as [std::string::String; 0]
         );
     }
 
@@ -480,7 +479,7 @@ mod tests {
         let (cfg, warnings) =
             Config::load_with_warnings(Path::new("/nonexistent/teleport-tui.toml"));
         assert_eq!(cfg, Config::default());
-        assert!(warnings.is_empty());
+        assert_eq!(warnings, [] as [std::string::String; 0]);
     }
 
     #[test]
@@ -557,7 +556,7 @@ mod tests {
         let cfg = Config::parse("kube_tools = \"shell, k9s, lens\"\n");
         assert_eq!(cfg.kube_tools, vec!["shell", "k9s", "lens"]);
         // absent -> empty (caller falls back to defaults)
-        assert!(Config::parse("").kube_tools.is_empty());
+        assert_eq!(Config::parse("").kube_tools, [] as [std::string::String; 0]);
     }
 
     #[test]
@@ -613,7 +612,7 @@ mod tests {
         // No system file at all is the normal case.
         let (eff, _, warnings) = Config::load_layered(Some(&d.join("absent")), &usr);
         assert_eq!(eff.user.as_deref(), Some("alice"));
-        assert!(warnings.is_empty());
+        assert_eq!(warnings, [] as [std::string::String; 0]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

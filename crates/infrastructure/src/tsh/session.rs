@@ -110,7 +110,10 @@ mod tests {
 
     #[test]
     fn empty_list_and_malformed_output() {
-        assert!(parse_sessions("[]").unwrap().is_empty());
+        assert_eq!(
+            parse_sessions("[]").unwrap(),
+            [] as [domain::session::ActiveSession; 0]
+        );
         assert!(matches!(
             parse_sessions("not json"),
             Err(DomainError::Parse { .. })

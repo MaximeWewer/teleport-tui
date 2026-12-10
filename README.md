@@ -128,7 +128,7 @@ the target is installed automatically through `rust-toolchain.toml`), so it has 
 dependency and runs on any distribution. On macOS or Windows, build for the native target
 instead, e.g. `CARGO_BUILD_TARGET=aarch64-apple-darwin cargo build --release`.
 
-Needs Rust 1.98+ (pinned via `rust-toolchain.toml`).
+Needs Rust 1.100+ (pinned via `rust-toolchain.toml`).
 
 In every case, `tsh` must be on your `PATH` (or set `tsh_path` in the config); `tctl` is
 optional and enables the admin tabs when present.

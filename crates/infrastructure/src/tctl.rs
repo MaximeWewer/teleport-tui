@@ -472,7 +472,7 @@ mod tests {
     fn parses_users_fixture() {
         let users = parse_users(include_str!("../tests/fixtures/users.json")).unwrap();
         assert_eq!(users.len(), 2);
-        assert!(!users[0].roles.is_empty());
+        assert_ne!(users[0].roles, [] as [std::string::String; 0]);
     }
 
     #[test]

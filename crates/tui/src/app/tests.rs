@@ -708,7 +708,7 @@ fn scoped_admin_does_not_list_when_the_cluster_switch_fails() {
 
     // No `tctl` read on whatever cluster the profile was left on.
     assert_eq!(listed.load(Ordering::SeqCst), 0);
-    assert!(app.visible.is_empty());
+    assert_eq!(app.visible, [] as [usize; 0]);
     assert!(
         app.status
             .as_deref()
@@ -1605,8 +1605,8 @@ fn prefetch_warms_all_tabs_on_start() {
     // Synchronous bootstrap runs the prefetch inline: every visible tab is
     // loaded and cached, so later switches are instant (no per-tab wait).
     let app = test_app();
-    assert!(!app.lists.nodes.is_empty()); // active tab
-    assert!(!app.lists.kube.is_empty()); // prefetched
+    assert_ne!(app.lists.nodes, [] as [domain::node::SshNode; 0]); // active tab
+    assert_ne!(app.lists.kube, [] as [domain::resource::KubeCluster; 0]); // prefetched
     for tab in [
         Tab::Kube,
         Tab::Db,
@@ -1884,7 +1884,7 @@ fn tokens_prefetched_at_startup_and_kept_on_leave() {
     // like the other admin tabs, and not scrubbed when leaving the tab.
     assert!(app.cache_key.contains_key(&Tab::Tokens));
     app.on_key(press('8'));
-    assert!(!app.lists.tokens.is_empty());
+    assert_ne!(app.lists.tokens, [] as [domain::admin::ProvisionToken; 0]);
     app.on_key(press('1')); // leave to SSH
     assert!(
         !app.lists.tokens.is_empty(),
@@ -1959,17 +1959,17 @@ fn token_rm_opens_confirm_then_cancels() {
 #[test]
 fn logout_clears_all_resources() {
     let mut app = test_app(); // logged in; nodes + topology loaded at bootstrap
-    assert!(!app.lists.nodes.is_empty());
+    assert_ne!(app.lists.nodes, [] as [domain::node::SshNode; 0]);
     assert!(app.topology.is_some());
     // Post-logout status refresh reports no active session → wipe everything.
     app.apply(
         0,
         JobResult::Status(Ok(domain::profile::SessionStatus::default())),
     );
-    assert!(app.lists.nodes.is_empty());
+    assert_eq!(app.lists.nodes, [] as [domain::node::SshNode; 0]);
     assert!(app.topology.is_none());
     assert!(!app.admin_allowed);
-    assert!(app.visible.is_empty());
+    assert_eq!(app.visible, [] as [usize; 0]);
     assert!(app.profile.is_none());
 }
 

@@ -64,7 +64,7 @@ mod tests {
     fn parses_apps_fixture() {
         let apps = parse_apps(include_str!("../../tests/fixtures/apps.json")).unwrap();
         assert_eq!(apps.len(), 2);
-        assert!(!apps[0].public_addr.is_empty());
+        assert_ne!(apps[0].public_addr, "");
     }
 
     #[test]

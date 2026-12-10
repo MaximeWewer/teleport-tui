@@ -742,14 +742,26 @@ mod tests {
         };
         let users = ListUsers::new(&repo).execute().unwrap();
         assert_eq!(users[0].name.as_str(), "alice");
-        assert!(ListRoles::new(&repo).execute().unwrap().is_empty());
-        assert!(ListTokens::new(&repo).execute().unwrap().is_empty());
-        assert!(ListBots::new(&repo).execute().unwrap().is_empty());
-        assert!(ListInstances::new(&repo).execute().unwrap().is_empty());
+        assert_eq!(
+            ListRoles::new(&repo).execute().unwrap(),
+            [] as [domain::admin::AdminRole; 0]
+        );
+        assert_eq!(
+            ListTokens::new(&repo).execute().unwrap(),
+            [] as [domain::admin::ProvisionToken; 0]
+        );
+        assert_eq!(
+            ListBots::new(&repo).execute().unwrap(),
+            [] as [domain::admin::Bot; 0]
+        );
+        assert_eq!(
+            ListInstances::new(&repo).execute().unwrap(),
+            [] as [domain::admin::Instance; 0]
+        );
         assert!(ProbeAdminRights::new(&repo).execute().unwrap());
         assert!(!ProbeAdminRights::new(&Admin::default()).execute().unwrap());
         // Listings are reads: nothing was recorded as a write.
-        assert!(repo.calls().is_empty());
+        assert_eq!(repo.calls(), [] as [std::string::String; 0]);
     }
 
     /// Minimal admin adapter that only implements the required methods, so the
@@ -862,7 +874,7 @@ mod tests {
         };
         let status = ListProfiles::new(&gw).execute().unwrap();
         assert_eq!(status.active.unwrap().username, "alice");
-        assert!(status.profiles.is_empty());
+        assert_eq!(status.profiles, [] as [domain::profile::ProfileSummary; 0]);
     }
 
     #[test]

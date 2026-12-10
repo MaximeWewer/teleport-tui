@@ -150,8 +150,7 @@ impl App {
         } else {
             self.topology
                 .as_ref()
-                .map(|t| t.selected().name.to_string())
-                .unwrap_or_default()
+                .map_or_default(|t| t.selected().name.to_string())
         }
     }
 

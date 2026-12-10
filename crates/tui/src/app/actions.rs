@@ -94,11 +94,7 @@ impl App {
             user: self.prefs.user.clone().unwrap_or_default(),
             auth: self.prefs.auth.clone(),
             mfa: self.prefs.mfa,
-            refresh: self
-                .prefs
-                .refresh_seconds
-                .map(|n| n.to_string())
-                .unwrap_or_default(),
+            refresh: self.prefs.refresh_seconds.map_or_default(|n| n.to_string()),
             kube_tools: self.prefs.kube_tools.join(", "),
             field: 0,
         };
@@ -584,17 +580,13 @@ impl App {
     }
 
     fn profile_logins(&self) -> Vec<String> {
-        self.profile
-            .as_ref()
-            .map(|p| p.logins.clone())
-            .unwrap_or_default()
+        self.profile.as_ref().map_or_default(|p| p.logins.clone())
     }
 
     fn profile_kube_users(&self) -> Vec<String> {
         self.profile
             .as_ref()
-            .map(|p| p.kubernetes_users.clone())
-            .unwrap_or_default()
+            .map_or_default(|p| p.kubernetes_users.clone())
     }
 
     /// Decide how to obtain the user for a pending connection:

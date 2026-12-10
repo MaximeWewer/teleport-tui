@@ -65,7 +65,7 @@ mod tests {
         let stdout = include_str!("../../tests/fixtures/nodes.json");
         let nodes = parse_nodes(stdout).unwrap();
         assert_eq!(nodes.len(), 2);
-        assert!(!nodes[0].hostname.as_str().is_empty());
+        assert_ne!(nodes[0].hostname.as_str(), "");
         assert!(nodes[0].matches("linux") || nodes[1].matches("linux"));
     }
 

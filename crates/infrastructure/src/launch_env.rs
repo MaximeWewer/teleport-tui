@@ -142,8 +142,7 @@ fn run_with_timeout(
             .lines()
             .map(str::trim)
             .find(|l| !l.is_empty())
-            .map(|l| format!(": {}", l.chars().take(160).collect::<String>()))
-            .unwrap_or_default();
+            .map_or_default(|l| format!(": {}", l.chars().take(160).collect::<String>()));
         Err(redact_message(&format!(
             "launch_env_command failed ({code}){detail}"
         )))

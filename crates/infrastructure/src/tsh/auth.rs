@@ -363,7 +363,7 @@ mod tests {
         let s =
             parse_status_json(include_str!("../../tests/fixtures/status_loggedout.json")).unwrap();
         assert!(s.active.is_none());
-        assert!(s.profiles.is_empty());
+        assert_eq!(s.profiles, [] as [domain::profile::ProfileSummary; 0]);
     }
 
     #[test]
