@@ -278,7 +278,32 @@ impl App {
             self.spinner = self.spinner.wrapping_add(1);
             changed = true;
         }
-        changed
+        changed | self.reap_dead_background()
+    }
+
+    /// Drop the background proxy / forwards whose process died on its own
+    /// (expired certificate, network loss, …) instead of listing them as up
+    /// until the user stops them. Returns whether anything was removed.
+    fn reap_dead_background(&mut self) -> bool {
+        let mut notes = Vec::new();
+        if let Some(proxy) = self.proxy.as_mut()
+            && proxy.has_exited()
+        {
+            notes.push(format!("proxy {} stopped", proxy.name));
+            // Dropping it reaps the child (and its process group).
+            self.proxy = None;
+            if self.mode == Mode::AppProxy {
+                self.mode = Mode::Normal;
+            }
+        }
+        for f in self.forwards.remove_where(Forward::has_exited) {
+            notes.push(format!("forward {} · {} stopped", f.spec, f.target));
+        }
+        if notes.is_empty() {
+            return false;
+        }
+        self.status = Some(format!("⚠ {} unexpectedly", notes.join(", ")));
+        true
     }
 
     #[must_use]

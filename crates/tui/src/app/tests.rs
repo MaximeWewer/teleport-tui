@@ -2699,3 +2699,46 @@ fn admin_tabs_are_not_prefetched_while_a_leaf_is_selected() {
         app.cache_key
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn dead_forwards_and_proxies_are_dropped_on_tick() {
+    use std::process::Command;
+    let mut app = test_app();
+    app.attach_forward(Forward::new(
+        Command::new("sleep").arg("30").spawn().unwrap(),
+        "8080:localhost:80".to_owned(),
+        "root@web-01".to_owned(),
+        "root.example".to_owned(),
+    ));
+    app.attach_forward(Forward::new(
+        Command::new("true").spawn().unwrap(),
+        "9090:localhost:90".to_owned(),
+        "root@web-02".to_owned(),
+        "root.example".to_owned(),
+    ));
+    app.attach_proxy(AppProxy::new(
+        Command::new("true").spawn().unwrap(),
+        "grafana".to_owned(),
+        "http://127.0.0.1:1".to_owned(),
+        ProxyKind::App,
+    ));
+    // Let the short-lived children exit.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.forwards.len() == 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        app.tick();
+    }
+    assert_eq!(app.forwards.len(), 1);
+    assert_eq!(app.forwards.items()[0].spec, "8080:localhost:80");
+    assert!(app.proxy.is_none());
+    assert_eq!(app.mode, Mode::Normal);
+    let status = app.status.clone().unwrap_or_default();
+    assert!(
+        status.contains("grafana") && status.contains("9090"),
+        "{status}"
+    );
+    // The live one is untouched by further ticks.
+    app.tick();
+    assert_eq!(app.forwards.len(), 1);
+}

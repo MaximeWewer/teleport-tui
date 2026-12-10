@@ -375,6 +375,13 @@ impl AppProxy {
     }
 }
 
+impl AppProxy {
+    /// Whether the proxy process died on its own (see [`crate::proxy::has_exited`]).
+    pub(crate) fn has_exited(&mut self) -> bool {
+        crate::proxy::has_exited(&mut self.child)
+    }
+}
+
 impl Drop for AppProxy {
     fn drop(&mut self) {
         crate::proxy::stop_child(&mut self.child);
@@ -407,6 +414,13 @@ impl Forward {
             target,
             cluster,
         }
+    }
+}
+
+impl Forward {
+    /// Whether the tunnel process died on its own (see [`crate::proxy::has_exited`]).
+    pub(crate) fn has_exited(&mut self) -> bool {
+        crate::proxy::has_exited(&mut self.child)
     }
 }
 

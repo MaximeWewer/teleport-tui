@@ -185,6 +185,22 @@ impl<T> PickList<T> {
         self.sel = self.sel.min(self.items.len().saturating_sub(1));
     }
 
+    /// Remove (and drop) every item `dead` flags, keeping the selection in
+    /// range. Returns the removed items.
+    pub(crate) fn remove_where(&mut self, mut dead: impl FnMut(&mut T) -> bool) -> Vec<T> {
+        let (mut kept, mut removed) = (Vec::new(), Vec::new());
+        for mut item in self.items.drain(..) {
+            if dead(&mut item) {
+                removed.push(item);
+            } else {
+                kept.push(item);
+            }
+        }
+        self.items = kept;
+        self.clamp();
+        removed
+    }
+
     /// Remove and return the selected item, keeping the selection in range.
     pub(crate) fn remove_selected(&mut self) -> Option<T> {
         let removed = (self.sel < self.items.len()).then(|| self.items.remove(self.sel));

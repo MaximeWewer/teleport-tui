@@ -577,6 +577,42 @@ pub(crate) fn stop_child(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Whether a background child (proxy, forward) has exited on its own.
+///
+/// On Unix this peeks with `waitid(WNOWAIT)`: the dead child stays a zombie, so
+/// its pid - which is also its process group id - can't be recycled before
+/// [`stop_child`] signals the group (a helper may outlive the leader) and reaps
+/// it. Elsewhere `try_wait` is used (there is no group signal to protect).
+#[cfg_attr(
+    all(unix, not(target_os = "openbsd")),
+    expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the try_wait fallback (Windows) needs &mut"
+    )
+)]
+pub(crate) fn has_exited(child: &mut Child) -> bool {
+    #[cfg(all(unix, not(target_os = "openbsd")))]
+    {
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+        i32::try_from(child.id())
+            .ok()
+            .and_then(Pid::from_raw)
+            .is_some_and(|pid| {
+                matches!(
+                    waitid(
+                        WaitId::Pid(pid),
+                        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+                    ),
+                    Ok(Some(_))
+                )
+            })
+    }
+    #[cfg(not(all(unix, not(target_os = "openbsd"))))]
+    {
+        matches!(child.try_wait(), Ok(Some(_)))
+    }
+}
+
 /// Open the default browser at `url` (best-effort, per-OS, no shell metachars -
 /// the URL is a controlled localhost address).
 fn open_browser(url: &str) {
